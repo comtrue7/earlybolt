@@ -1,5 +1,12 @@
 mod platform;
 mod tools;
+mod codex_account;
+mod reset_credits;
+mod claude_usage;
+mod claude_web;
+#[cfg(windows)]
+mod claude_browser;
+mod popup_position;
 
 use chrono::{DateTime, Duration as CDuration, Local, TimeZone};
 use serde::{Deserialize, Serialize};
@@ -48,7 +55,15 @@ struct RunSummary {
     ok: usize,
     total: usize,
     failed: Vec<String>,
+    #[serde(default)]
+    origin: Option<RunOrigin>,
+    #[serde(default)]
+    scheduled_for: Option<i64>,
 }
+
+#[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
+#[serde(rename_all = "snake_case")]
+enum RunOrigin { Scheduled, Manual, CommandLine }
 
 #[derive(Serialize, Clone)]
 struct Progress {
@@ -69,6 +84,9 @@ struct Settings {
     first_ping: u32,
     pings_per_day: u32,
     tools_on: HashMap<String, bool>,
+    quota_widget: bool,
+    widget_pinned: bool,
+    widget_compact: bool,
     show_time_in_tray: bool,
     wake_enabled: bool,
     /// Latest slot already handled, so a slot never fires twice
@@ -88,6 +106,9 @@ impl Default for Settings {
             first_ping: 6 * 60,
             pings_per_day: 4,
             tools_on: HashMap::new(),
+            quota_widget: false,
+            widget_pinned: false,
+            widget_compact: false,
             show_time_in_tray: false,
             wake_enabled: false,
             last_slot: Local::now().timestamp(),
@@ -100,6 +121,8 @@ impl Default for Settings {
 
 #[derive(Serialize, Clone, Default)]
 struct ToolStatus {
+    #[serde(skip)]
+    account_generation: u64,
     installed: Option<bool>,
     /// None: no reliable way to check (Antigravity)
     logged_in: Option<bool>,
@@ -110,9 +133,294 @@ struct ToolStatus {
     sign_in_url: Option<String>,
 }
 
+/// Quotas are derived only from the providers' actual usage values.
+/// If unavailable, percentage stays null rather than showing an estimate.
+#[derive(Serialize, Clone)]
+struct QuotaWindow {
+    remaining_percent: u32,
+    resets_at: Option<i64>,
+}
+
+#[derive(Serialize, Clone, Default)]
+struct QuotaStatus {
+    five_hour: Option<QuotaWindow>,
+    weekly: Option<QuotaWindow>,
+    checked_at: Option<i64>,
+    error: Option<String>,
+    account_email: Option<String>,
+    account_plan: Option<String>,
+    reset_credits: Option<reset_credits::Summary>,
+    source: Option<String>,
+}
+
+fn parse_quota(response: &serde_json::Value) -> Result<QuotaStatus, String> {
+    let result = response.get("result").ok_or("No quota response")?;
+    let bucket = result.get("rateLimitsByLimitId")
+        .and_then(|v| v.get("codex"))
+        .filter(|v| v.is_object())
+        .or_else(|| result.get("rateLimits"))
+        .ok_or("No Codex rate-limit bucket")?;
+    let mut status = QuotaStatus {
+        checked_at: Some(Local::now().timestamp()),
+        account_email: response["earlyboltAccount"]["email"].as_str().map(String::from),
+        account_plan: response["earlyboltAccount"]["plan_type"].as_str().map(String::from),
+        reset_credits: reset_credits::Summary::codex(&result["rateLimitResetCredits"]),
+        ..Default::default()
+    };
+    for key in ["primary", "secondary"] {
+        let Some(w) = bucket.get(key) else { continue };
+        let Some(window_mins) = w.get("windowDurationMins").and_then(|v| v.as_u64()) else { continue };
+        let Some(used) = w.get("usedPercent").and_then(|v| v.as_f64()) else { continue };
+        if !used.is_finite() { continue; }
+        let item = QuotaWindow {
+            remaining_percent: (100.0 - used).clamp(0.0, 100.0).round() as u32,
+            resets_at: w.get("resetsAt").and_then(|v| v.as_i64()),
+        };
+        match window_mins {
+            300 => status.five_hour = Some(item),
+            10080 => status.weekly = Some(item),
+            _ => {} // Do not mislabel a monthly/15-minute window as 5-hour/weekly.
+        }
+    }
+    if status.five_hour.is_none() && status.weekly.is_none() {
+        return Err("Codex did not provide a 5-hour or weekly window".into());
+    }
+    Ok(status)
+}
+
+fn parse_claude_quota(response: &serde_json::Value) -> Result<QuotaStatus, String> {
+    let checked_at = response.get("checked_at").and_then(|v| v.as_i64())
+        .ok_or("Claude usage connection required")?;
+    let now = Local::now().timestamp();
+    if checked_at <= 0 || checked_at > now + 60 {
+        return Err("Claude usage snapshot timestamp is invalid".into());
+    }
+    let window = |key: &str| -> Option<QuotaWindow> {
+        let w = response.get(key)?;
+        let used = w.get("utilization")?.as_f64()?;
+        if !used.is_finite() { return None; }
+        let resets_at = w.get("resets_at").and_then(|v| {
+            v.as_i64().or_else(|| v.as_str()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|date| date.timestamp()))
+        });
+        if resets_at.is_none() && now - checked_at > 3600 { return None; }
+        if resets_at.is_some_and(|reset| reset <= now) { return None; }
+        Some(QuotaWindow { remaining_percent: (100.0 - used).clamp(0.0, 100.0).round() as u32, resets_at })
+    };
+    let status = QuotaStatus {
+        five_hour: window("five_hour"), weekly: window("seven_day"),
+        checked_at: Some(checked_at), reset_credits: reset_credits::Summary::claude(&response["reset_credits"]),
+        source: response["source"].as_str().map(String::from), ..Default::default()
+    };
+    if status.five_hour.is_none() && status.weekly.is_none() {
+        return Err("Claude did not provide subscription usage windows".into());
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod quota_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn codex_bucket_takes_priority_and_maps_windows_by_duration() {
+        let status = parse_quota(&json!({"result": {
+            "rateLimits": {"primary": {"usedPercent": 99, "windowDurationMins": 300}},
+            "rateLimitsByLimitId": {"codex": {
+                "primary": {"usedPercent": 69, "windowDurationMins": 10080, "resetsAt": 1793266200i64},
+                "secondary": {"usedPercent": 28, "windowDurationMins": 300, "resetsAt": 1792846200i64}
+            }}
+        }})).unwrap();
+        let five = status.five_hour.unwrap();
+        assert_eq!(five.remaining_percent, 72);
+        assert_eq!(five.resets_at, Some(1792846200));
+        assert_eq!(status.weekly.unwrap().remaining_percent, 31);
+    }
+
+    #[test]
+    fn null_bucket_falls_back_to_legacy_rate_limits() {
+        let status = parse_quota(&json!({"result": {
+            "rateLimitsByLimitId": {"codex": null},
+            "rateLimits": {"primary": {"usedPercent": 12.4, "windowDurationMins": 300}}
+        }})).unwrap();
+        let five = status.five_hour.unwrap();
+        assert_eq!(five.remaining_percent, 88);
+        assert_eq!(five.resets_at, None);
+        assert!(status.weekly.is_none());
+    }
+
+    #[test]
+    fn percentages_are_clamped_to_valid_bounds() {
+        let status = parse_quota(&json!({"result": {"rateLimits": {
+            "primary": {"usedPercent": 120, "windowDurationMins": 300},
+            "secondary": {"usedPercent": -5, "windowDurationMins": 10080}
+        }}})).unwrap();
+        assert_eq!(status.five_hour.unwrap().remaining_percent, 0);
+        assert_eq!(status.weekly.unwrap().remaining_percent, 100);
+    }
+
+    #[test]
+    fn missing_usage_and_unknown_windows_are_not_guessed() {
+        for bucket in [json!(null), json!({}),
+            json!({"primary": {"usedPercent": null, "windowDurationMins": 300}}),
+            json!({"primary": {"usedPercent": 25, "windowDurationMins": 15}})
+        ] {
+            assert!(parse_quota(&json!({"result": {"rateLimits": bucket}})).is_err());
+        }
+        assert!(parse_quota(&json!({"error": {"message": "not logged in"}})).is_err());
+    }
+
+    #[test]
+    fn existing_settings_load_with_widget_disabled() {
+        let settings: Settings = serde_json::from_value(json!({"lang": "ko"})).unwrap();
+        assert!(!settings.quota_widget);
+        assert!(!settings.widget_pinned);
+        assert!(!settings.widget_compact);
+        assert_eq!(settings.lang, "ko");
+    }
+
+    #[test]
+    fn minimal_widget_preference_survives_settings_round_trip() {
+        let settings: Settings = serde_json::from_value(json!({"widget_compact":true})).unwrap();
+        assert!(settings.widget_compact);
+        let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert!(restored.widget_compact);
+        assert_eq!(restored.first_ping, settings.first_ping);
+    }
+
+    #[test]
+    fn claude_snapshot_keeps_unexpired_windows_and_rejects_invalid_values() {
+        let now = Local::now().timestamp();
+        let data = json!({"checked_at": now,
+            "five_hour": {"utilization": 23.5, "resets_at": now + 3600},
+            "seven_day": {"utilization": 61, "resets_at": now + 86400}
+        });
+        let status = parse_claude_quota(&data).unwrap();
+        assert_eq!(status.five_hour.unwrap().remaining_percent, 77);
+        assert_eq!(status.weekly.unwrap().remaining_percent, 39);
+        assert_eq!(status.checked_at, Some(now));
+        let mut old = data.clone();
+        old["checked_at"] = json!(now - 3601);
+        assert_eq!(parse_claude_quota(&old).unwrap().five_hour.unwrap().remaining_percent, 77);
+        old["five_hour"]["resets_at"] = json!(null);
+        assert!(parse_claude_quota(&old).unwrap().five_hour.is_none());
+        let mut expired = data;
+        expired["five_hour"]["resets_at"] = json!(now - 1);
+        assert!(parse_claude_quota(&expired).unwrap().five_hour.is_none());
+        assert!(parse_claude_quota(&json!({"checked_at": now, "five_hour": {"utilization": null}})).is_err());
+    }
+}
+
+fn read_claude_limits(app: &AppHandle) -> Result<serde_json::Value, String> {
+    let web = app.state::<claude_web::Client>();
+    if web.enabled() {
+        match web.snapshot().and_then(|data| parse_claude_quota(&data).map(|_| data)) {
+            Ok(data) => return Ok(data),
+            Err(error) => {
+                return claude_usage::read_limits().and_then(|mut data| {
+                    parse_claude_quota(&data).map_err(|_| error.clone())?;
+                    data["source"] = serde_json::json!("claude_code");
+                    Ok(data)
+                }).map_err(|_| error);
+            }
+        }
+    }
+    claude_usage::read_limits().map(|mut data| { data["source"] = serde_json::json!("claude_code"); data })
+}
+
+fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
+    if !cfg!(windows) { return; }
+    let now = Local::now().timestamp();
+    if !force && now - core.quota_last_refresh.load(Ordering::SeqCst) < 300 { return; }
+    if core.quota_refreshing.swap(true, Ordering::SeqCst) { return; }
+    if force { claude_web::refresh(&app); }
+    core.quota_last_refresh.store(now, Ordering::SeqCst);
+    thread::spawn(move || {
+        let path = platform::user_path();
+        for id in ["claude", "codex", "codex_b"] {
+            let generation = {
+                let statuses = core.status.lock().unwrap();
+                let status = statuses.get(id);
+                if status.is_some_and(|s| s.busy.as_deref() == Some("signing_in")) { continue; }
+                status.map_or(0, |s| s.account_generation)
+            };
+            let result = if id == "claude" {
+                read_claude_limits(&app).and_then(|data| parse_claude_quota(&data))
+            } else {
+                platform::read_codex_limits(id, &path, &core.log_dir, Duration::from_secs(18)).and_then(|data| parse_quota(&data))
+            };
+            let mut quota = match result {
+                Ok(status) => status,
+                Err(e) => QuotaStatus {
+                    checked_at: Some(Local::now().timestamp()), error: Some(e), ..Default::default()
+                },
+            };
+            if id != "claude" {
+                if let Some(account) = codex_account::Profile::at(&platform::home(), id).ok().and_then(|p| p.saved()) {
+                    quota.account_email = Some(account.email);
+                    quota.account_plan = account.plan_type;
+                }
+            }
+            // A login may have begun while the request was running. Do not restore old data.
+            let mut status = core.status.lock().unwrap();
+            let entry = status.entry(id.into()).or_default();
+            if entry.busy.as_deref() == Some("signing_in") || entry.account_generation != generation { continue; }
+            if id != "claude" && quota.error.as_deref().is_some_and(|e| e.starts_with("CODEX_")) {
+                entry.logged_in = Some(false);
+            } else if id != "claude" && quota.error.is_none() {
+                entry.logged_in = Some(true);
+            }
+            core.quotas.lock().unwrap().insert(id.into(), quota);
+            drop(status);
+            let _ = app.emit("changed", ());
+        }
+        core.quota_refreshing.store(false, Ordering::SeqCst);
+        let _ = app.emit("changed", ());
+    });
+}
+
+fn apply_widget_visibility(app: &AppHandle, core: &Arc<Core>, show: bool) {
+    {
+        let mut settings = core.settings.lock().unwrap();
+        settings.quota_widget = show;
+        core.save(&settings);
+    }
+    if let Some(window) = app.get_webview_window("quota_widget") {
+        if show {
+            let opening = !window.is_visible().unwrap_or(false);
+            if !core.settings.lock().unwrap().widget_pinned { place_panel(&window); }
+            else { constrain_popup(&window); }
+            let _ = window.show();
+            let _ = window.set_focus();
+            if opening {
+                refresh_quotas(app.clone(), core.clone(), true);
+                let _ = window.emit("widget-opened", ());
+            }
+        } else {
+            let _ = window.hide();
+        }
+    }
+    let _ = app.emit("changed", ());
+}
+
+fn toggle_widget(app: &AppHandle) {
+    let core = app.state::<Arc<Core>>().inner().clone();
+    let visible = app.get_webview_window("quota_widget").is_some_and(|w| w.is_visible().unwrap_or(false));
+    if !visible && Local::now().timestamp_millis() - core.widget_hidden_at.load(Ordering::SeqCst) < 300 { return; }
+    apply_widget_visibility(app, &core, !visible);
+}
+
 struct Core {
     settings: Mutex<Settings>,
     status: Mutex<HashMap<String, ToolStatus>>,
+    quotas: Mutex<HashMap<String, QuotaStatus>>,
+    quota_refreshing: AtomicBool,
+    quota_last_refresh: AtomicI64,
+    widget_hotkey: AtomicBool,
+    widget_hidden_at: AtomicI64,
+    widget_dragging: AtomicBool,
     running: AtomicBool,
     progress: Mutex<Option<Progress>>,
     /// When the panel was hidden by losing focus (ms); keeps that same tray click from reopening it
@@ -212,8 +520,7 @@ fn tick(app: &AppHandle, core: &Arc<Core>) {
         let now = Local::now();
         match recent_slot(&s) {
             // Skip slots more than 10 minutes old: opening a window at a random later time would shift the day
-            Some(slot) if s.enabled && !core.running.load(Ordering::SeqCst)
-                && slot.timestamp() > s.last_slot && (now - slot).num_seconds() < 600 => {
+            Some(slot) if slot_is_due(s.enabled, core.running.load(Ordering::SeqCst), s.last_slot, slot.timestamp(), now.timestamp()) => {
                 s.last_slot = slot.timestamp();
                 core.save(&s);
                 Some(slot)
@@ -222,26 +529,75 @@ fn tick(app: &AppHandle, core: &Arc<Core>) {
         }
     };
     if let Some(slot) = fire {
-        run_all(app, core, &format!("scheduled {}", slot.format("%H:%M")));
+        run_all(app, core, RunOrigin::Scheduled, Some(slot.timestamp()));
     }
     update_tray(app, core);
+}
+
+fn slot_is_due(enabled: bool, running: bool, last_slot: i64, slot: i64, now: i64) -> bool {
+    enabled && !running && slot > last_slot && (0..600).contains(&(now - slot))
+}
+
+#[cfg(test)]
+mod schedule_tests {
+    use super::*;
+
+    #[test]
+    fn default_schedule_keeps_all_four_cli_calls_and_the_ten_minute_grace() {
+        let settings = Settings::default();
+        assert_eq!(schedule(&settings), vec![360, 662, 964, 1266]);
+        let slot = 1_792_800_000;
+        assert!(slot_is_due(true, false, slot - 1, slot, slot));
+        assert!(slot_is_due(true, false, slot - 1, slot, slot + 13));
+        assert!(slot_is_due(true, false, slot - 1, slot, slot + 599));
+        assert!(!slot_is_due(true, false, slot - 1, slot, slot + 600));
+        assert!(!slot_is_due(true, false, slot - 1, slot, slot - 1));
+    }
+
+    #[test]
+    fn disabled_busy_and_completed_slots_never_run_twice() {
+        let slot = 1_792_800_000;
+        assert!(!slot_is_due(false, false, slot - 1, slot, slot + 13));
+        assert!(!slot_is_due(true, true, slot - 1, slot, slot + 13));
+        assert!(!slot_is_due(true, false, slot, slot, slot + 13));
+        assert!(!slot_is_due(true, false, slot + 1, slot, slot + 13));
+    }
+
+    #[test]
+    fn previous_run_history_loads_without_guessing_how_it_was_started() {
+        let prior: RunSummary = serde_json::from_str(r#"{"at":123,"ok":3,"total":3,"failed":[]}"#).unwrap();
+        assert_eq!(prior.origin, None);
+        assert_eq!(prior.scheduled_for, None);
+        let new = RunSummary {origin: Some(RunOrigin::Scheduled), scheduled_for: Some(120), ..prior};
+        let saved = serde_json::to_value(new).unwrap();
+        assert_eq!(saved["origin"], "scheduled");
+        assert_eq!(saved["scheduled_for"], 120);
+    }
 }
 
 fn check_tools(core: &Core, path: &str) {
     let home = platform::home();
     for t in tools::all() {
-        let installed = platform::find_exe(t.id, path).is_some();
-        let logged_in = if !installed {
+        let binary = if t.id == "codex_b" { "codex" } else { t.id };
+        let installed = platform::find_exe(binary, path).is_some();
+        let mut logged_in = if !installed {
             Some(false)
         } else {
             match t.id {
                 "claude" => {
                     let (_, out) = platform::run_tool(&["claude".into(), "auth".into(), "status".into(), "--json".into()],
                                                       path, &core.log_dir, Duration::from_secs(20));
-                    Some(out.contains("\"loggedIn\": true") || out.contains("\"loggedIn\":true"))
+                    let signed = serde_json::from_str::<serde_json::Value>(&out).ok()
+                        .and_then(|value| value["loggedIn"].as_bool()).unwrap_or(false);
+                    // Reuse an existing CLI sign-in without opening another login flow.
+                    if signed && !claude_usage::connection_status().configured() {
+                        let _ = claude_usage::install(&claude_usage::config_dir());
+                    }
+                    Some(signed)
                 }
-                "codex" => Some(platform::run_tool(&["codex".into(), "login".into(), "status".into()],
-                                                   path, &core.log_dir, Duration::from_secs(20)).0),
+                "codex" | "codex_b" => Some(platform::run_tool_for_id(
+                    &["codex".into(), "login".into(), "status".into()],
+                    path, &core.log_dir, Duration::from_secs(20), t.id).0),
                 "grok" => Some(home.join(".grok").join("auth.json").exists()),
                 // The token file is where macOS/Linux keep it; elsewhere fall back to the last ping result
                 "agy" => {
@@ -252,6 +608,10 @@ fn check_tools(core: &Core, path: &str) {
                 _ => None,
             }
         };
+        if matches!(t.id, "codex" | "codex_b") && core.quotas.lock().unwrap().get(t.id)
+            .and_then(|q| q.error.as_deref()).is_some_and(|e| e.starts_with("CODEX_")) {
+            logged_in = Some(false);
+        }
         let mut st = core.status.lock().unwrap();
         let e = st.entry(t.id.into()).or_default();
         e.installed = Some(installed);
@@ -259,17 +619,24 @@ fn check_tools(core: &Core, path: &str) {
     }
 }
 
-fn run_all(app: &AppHandle, core: &Arc<Core>, trigger: &str) {
+fn run_all(app: &AppHandle, core: &Arc<Core>, origin: RunOrigin, scheduled_for: Option<i64>) {
     if core.running.swap(true, Ordering::SeqCst) {
         return;
     }
     let _awake = platform::Awake::hold();
     let path = platform::user_path();
+    let trigger = match (origin, scheduled_for.and_then(|at| Local.timestamp_opt(at, 0).single())) {
+        (RunOrigin::Scheduled, Some(slot)) => format!("scheduled {}", slot.format("%H:%M")),
+        (RunOrigin::Scheduled, None) => "scheduled".into(),
+        (RunOrigin::Manual, _) => "manual".into(),
+        (RunOrigin::CommandLine, _) => "command line".into(),
+    };
     core.log(&format!("── {trigger}"));
 
     let on = core.settings.lock().unwrap().tools_on.clone();
     let targets: Vec<_> = tools::all().into_iter()
-        .filter(|t| on.get(t.id).copied().unwrap_or(true) && platform::find_exe(t.id, &path).is_some())
+        .filter(|t| on.get(t.id).copied().unwrap_or(t.id != "codex_b") && platform::find_exe(if t.id == "codex_b" { "codex" } else { t.id }, &path).is_some()
+            && !core.status.lock().unwrap().get(t.id).is_some_and(|s| s.busy.is_some()))
         .collect();
     let total = targets.len();
     let mut failed = Vec::new();
@@ -283,7 +650,7 @@ fn run_all(app: &AppHandle, core: &Arc<Core>, trigger: &str) {
         let run = |cmds: &Vec<Vec<String>>| {
             let mut last = (true, String::new());
             for c in cmds {
-                last = platform::run_tool(c, &path, &core.log_dir, CALL_TIMEOUT);
+                last = platform::run_tool_for_id(c, &path, &core.log_dir, CALL_TIMEOUT, t.id);
                 if !last.0 {
                     break;
                 }
@@ -309,12 +676,14 @@ fn run_all(app: &AppHandle, core: &Arc<Core>, trigger: &str) {
 
     {
         let mut s = core.settings.lock().unwrap();
-        s.last_run = Some(RunSummary { at: Local::now().timestamp(), ok: total - failed.len(), total, failed: failed.clone() });
+        s.last_run = Some(RunSummary { at: Local::now().timestamp(), ok: total - failed.len(), total, failed: failed.clone(),
+            origin: Some(origin), scheduled_for });
         core.save(&s);
     }
     *core.progress.lock().unwrap() = None;
     check_tools(core, &path);
     core.running.store(false, Ordering::SeqCst);
+    refresh_quotas(app.clone(), core.clone(), true);
 
     if !failed.is_empty() {
         let body = core.t(&format!("Ping failed: {} — check the sign-in", failed.join(", ")),
@@ -348,6 +717,7 @@ fn tray_menu(app: &AppHandle, core: &Core) -> tauri::Result<Menu<tauri::Wry>> {
     Menu::with_items(app, &[
         &MenuItem::with_id(app, "open", core.t("Open Earlybolt", "Earlybolt 열기"), true, None::<&str>)?,
         &MenuItem::with_id(app, "run", core.t("Ping now", "지금 호출"), true, None::<&str>)?,
+        &MenuItem::with_id(app, "widget", core.t("AI quota widget", "AI 잔여량 위젯"), true, None::<&str>)?,
         &MenuItem::with_id(app, "guide", core.t("Guide", "설명"), true, None::<&str>)?,
         &MenuItem::with_id(app, "quit", core.t("Quit", "종료"), true, None::<&str>)?,
     ])
@@ -384,11 +754,27 @@ fn update_tray(app: &AppHandle, core: &Arc<Core>) {
 }
 
 fn place_panel(w: &tauri::WebviewWindow) {
-    let pos = if cfg!(target_os = "macos") { Position::TrayCenter } else { Position::TrayBottomCenter };
+    // TrayCenter anchors the window's bottom above the tray, rather than its top at the icon.
+    let pos = Position::TrayCenter;
     // Before the first tray click the tray position is unknown; fall back to a screen corner
     if w.move_window(pos).is_err() {
         let _ = w.move_window(if cfg!(target_os = "macos") { Position::TopRight } else { Position::BottomRight });
     }
+    constrain_popup(w);
+}
+
+fn constrain_popup(w: &tauri::WebviewWindow) {
+    if !cfg!(windows) { return; }
+    let Some(monitor) = w.current_monitor().ok().flatten()
+        .or_else(|| w.primary_monitor().ok().flatten()) else { return };
+    let (Ok(position), Ok(size)) = (w.outer_position(), w.outer_size()) else { return };
+    let area = monitor.work_area();
+    let inset = (12.0 * monitor.scale_factor()).ceil() as u32;
+    let next = tauri::PhysicalPosition::new(
+        popup_position::constrain_axis(position.x, size.width, area.position.x, area.size.width, inset),
+        popup_position::constrain_axis(position.y, size.height, area.position.y, area.size.height, inset),
+    );
+    if next != position { let _ = w.set_position(next); }
 }
 
 fn toggle_panel(app: &AppHandle) {
@@ -465,11 +851,24 @@ struct StateDto {
     wake_message: String,
     autostart: bool,
     tools: Vec<ToolDto>,
+    quotas: HashMap<String, QuotaStatus>,
+    quota_widget: bool,
+    widget_pinned: bool,
+    widget_compact: bool,
+    widget_hotkey: bool,
+    quota_refreshing: bool,
+    claude_connection: claude_usage::ConnectionStatus,
+    claude_web: claude_web::Status,
     version: String,
 }
 
 #[tauri::command]
 fn get_state(app: AppHandle, core: State<Arc<Core>>) -> StateDto {
+    if cfg!(windows) {
+        let quota = read_claude_limits(&app).and_then(|data| parse_claude_quota(&data))
+            .unwrap_or_else(|error| QuotaStatus { error: Some(error), ..Default::default() });
+        core.quotas.lock().unwrap().insert("claude".into(), quota);
+    }
     let s = core.settings.lock().unwrap().clone();
     let st = core.status.lock().unwrap().clone();
     let now = Local::now();
@@ -495,12 +894,20 @@ fn get_state(app: AppHandle, core: State<Arc<Core>>) -> StateDto {
         wake_enabled: s.wake_enabled,
         wake_message: core.wake_message.lock().unwrap().clone(),
         autostart: app.autolaunch().is_enabled().unwrap_or(false),
+        quotas: core.quotas.lock().unwrap().clone(),
+        quota_widget: s.quota_widget,
+        widget_pinned: s.widget_pinned,
+        widget_compact: s.widget_compact,
+        widget_hotkey: core.widget_hotkey.load(Ordering::SeqCst),
+        quota_refreshing: core.quota_refreshing.load(Ordering::SeqCst),
+        claude_connection: claude_usage::connection_status(),
+        claude_web: app.state::<claude_web::Client>().status(),
         tools: tools::all().into_iter().map(|t| {
             let ts = st.get(t.id).cloned().unwrap_or_default();
             ToolDto {
                 id: t.id,
                 name: t.name,
-                on: s.tools_on.get(t.id).copied().unwrap_or(true),
+                on: s.tools_on.get(t.id).copied().unwrap_or(t.id != "codex_b"),
                 installed: ts.installed,
                 logged_in: ts.logged_in,
                 busy: ts.busy,
@@ -568,7 +975,7 @@ fn update_settings(app: AppHandle, core: State<Arc<Core>>, patch: serde_json::Va
 #[tauri::command]
 fn run_now(app: AppHandle, core: State<Arc<Core>>) {
     let core = core.inner().clone();
-    thread::spawn(move || run_all(&app, &core, "manual"));
+    thread::spawn(move || run_all(&app, &core, RunOrigin::Manual, None));
 }
 
 #[tauri::command]
@@ -609,6 +1016,46 @@ fn install_tool(app: AppHandle, core: State<Arc<Core>>, id: String) {
 fn login_tool(app: AppHandle, core: State<Arc<Core>>, id: String) -> Result<(), String> {
     let core = core.inner().clone();
     let t = tools::all().into_iter().find(|t| t.id == id).ok_or("unknown tool")?;
+    #[cfg(windows)]
+    if matches!(t.id, "codex" | "codex_b") {
+        if core.running.load(Ordering::SeqCst) { return Err(core.t("Wait for the current ping to finish", "호출이 끝난 뒤 계정을 연결하세요")); }
+        {
+            let mut statuses = core.status.lock().unwrap();
+            let status = statuses.entry(id.clone()).or_default();
+            if status.busy.is_some() { return Ok(()); }
+            status.busy = Some("signing_in".into());
+            status.account_generation += 1;
+            core.quotas.lock().unwrap().remove(&id);
+        }
+        let child = match platform::open_codex_login_terminal(&id, &platform::user_path(), core.ko()) {
+            Ok(child) => child,
+            Err(error) => { set_busy(&core, &id, None); return Err(error); }
+        };
+        let _ = app.emit("changed", ());
+        thread::spawn(move || {
+            let result = platform::wait_codex_login(child, Duration::from_secs(300))
+                .and_then(|_| platform::read_codex_account(&id, &platform::user_path(), &core.log_dir, Duration::from_secs(18), true));
+            let success = result.is_ok();
+            if let Err(error) = result {
+                let account = codex_account::Profile::at(&platform::home(), &id).ok().and_then(|p| p.saved());
+                core.quotas.lock().unwrap().insert(id.clone(), QuotaStatus {
+                    error: Some(error), checked_at: Some(Local::now().timestamp()),
+                    account_email: account.as_ref().map(|a| a.email.clone()),
+                    account_plan: account.and_then(|a| a.plan_type), ..Default::default()
+                });
+            }
+            {
+                let mut statuses = core.status.lock().unwrap();
+                let status = statuses.entry(id).or_default();
+                status.busy = None;
+                status.logged_in = Some(success);
+            }
+            core.quota_last_refresh.store(0, Ordering::SeqCst);
+            if success { refresh_quotas(app.clone(), core.clone(), true); }
+            let _ = app.emit("changed", ());
+        });
+        return Ok(());
+    }
     // Windows has no `script` for a pseudo-terminal, so it uses the visible terminal like the others
     if t.id == "agy" && cfg!(not(windows)) {
         return agy_sign_in(app, core);
@@ -627,6 +1074,9 @@ fn login_tool(app: AppHandle, core: State<Arc<Core>>, id: String) -> Result<(), 
             let _ = app.emit("changed", ());
         }
         set_busy(&core, t.id, None);
+        if t.id == "claude" && core.status.lock().unwrap().get(t.id).and_then(|s| s.logged_in) == Some(true) {
+            let _ = claude_usage::install(&claude_usage::config_dir());
+        }
         let _ = app.emit("changed", ());
     });
     Ok(())
@@ -793,6 +1243,135 @@ fn hide_panel(app: AppHandle) {
 }
 
 #[tauri::command]
+fn refresh_quota(app: AppHandle, core: State<Arc<Core>>) {
+    refresh_quotas(app, core.inner().clone(), true);
+}
+
+#[tauri::command]
+fn set_widget_visible(app: AppHandle, core: State<Arc<Core>>, show: bool) {
+    apply_widget_visibility(&app, core.inner(), show);
+}
+
+#[tauri::command]
+fn set_widget_pinned(app: AppHandle, core: State<Arc<Core>>, pinned: bool) {
+    {
+        let mut settings = core.settings.lock().unwrap();
+        settings.widget_pinned = pinned;
+        core.save(&settings);
+    }
+    if pinned { apply_widget_visibility(&app, core.inner(), true); }
+    let _ = app.emit("changed", ());
+}
+
+#[tauri::command]
+fn connect_claude_usage() -> Result<(), String> {
+    claude_usage::install(&claude_usage::config_dir())
+}
+
+#[tauri::command]
+async fn reuse_claude_connection(app: AppHandle) -> Result<(), String> {
+    claude_web::off_ui(move || {
+        claude_usage::install(&claude_usage::config_dir())?;
+        claude_web::use_cli(&app)?;
+        let _ = app.emit("changed", ());
+        Ok(())
+    }).await
+}
+
+#[tauri::command]
+async fn connect_claude_web(app: AppHandle) -> Result<(), String> {
+    claude_web::off_ui(move || claude_web::connect(&app)).await
+}
+
+#[tauri::command]
+async fn close_claude_web(app: AppHandle) -> Result<(), String> {
+    claude_web::off_ui(move || claude_web::close(&app)).await
+}
+
+#[tauri::command]
+fn fit_quota_widget(app: AppHandle, height: f64) {
+    if !height.is_finite() { return; }
+    if let Some(window) = app.get_webview_window("quota_widget") {
+        let limit = window.current_monitor().ok().flatten().map(|monitor|
+            (monitor.work_area().size.height as f64 / monitor.scale_factor() - 24.0).max(300.0)).unwrap_or(522.0);
+        let _ = window.set_size(LogicalSize::new(416.0, height.clamp(300.0, limit.min(522.0))));
+        constrain_popup(&window);
+    }
+}
+
+#[tauri::command]
+fn open_claude_usage(app: AppHandle) -> Result<(), String> {
+    app.opener().open_url("https://claude.ai/settings/usage", None::<&str>).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn open_home(app: AppHandle) {
+    open_panel_view(&app, "home");
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    open_panel_view(&app, "settings");
+}
+
+fn open_panel_view(app: &AppHandle, view: &str) {
+    if let Some(window) = app.get_webview_window("panel") {
+        place_panel(&window);
+        let _ = window.show();
+        let _ = window.set_focus();
+        let _ = window.emit("show-view", view);
+    }
+}
+
+#[tauri::command]
+fn drag_widget(app: AppHandle, core: State<Arc<Core>>, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || y > 44.0 { return; }
+    if let Some(w) = app.get_webview_window("quota_widget") {
+        if core.widget_dragging.swap(true, Ordering::SeqCst) { return; }
+        #[cfg(windows)]
+        let origin = match (w.outer_position(), w.scale_factor()) {
+            (Ok(position), Ok(scale)) => (position, (
+                position.x.saturating_add((x * scale).round() as i32),
+                position.y.saturating_add((y * scale).round() as i32),
+            )),
+            _ => { core.widget_dragging.store(false, Ordering::SeqCst); return; }
+        };
+        #[cfg(not(windows))]
+        {
+            if w.start_dragging().is_err() {
+                core.widget_dragging.store(false, Ordering::SeqCst);
+                return;
+            }
+        }
+        let core = core.inner().clone();
+        thread::spawn(move || {
+            // Move in physical pixels while held, without entering Windows' focus-changing move loop.
+            loop {
+                #[cfg(windows)]
+                if let Some(pointer) = platform::widget_pointer_position() {
+                    let _ = w.set_position(tauri::PhysicalPosition::new(
+                        origin.0.x.saturating_add(pointer.0.saturating_sub(origin.1.0)),
+                        origin.0.y.saturating_add(pointer.1.saturating_sub(origin.1.1)),
+                    ));
+                }
+                // Include the release position even when IPC arrives after a fast drag.
+                if !platform::widget_pointer_down() { break; }
+                thread::sleep(Duration::from_millis(16));
+            }
+            thread::sleep(Duration::from_millis(100));
+            let handle = app.clone();
+            let _ = app.run_on_main_thread(move || {
+                if let Some(w) = handle.get_webview_window("quota_widget") {
+                    constrain_popup(&w);
+                    if w.is_visible().unwrap_or(false) { let _ = w.set_focus(); }
+                }
+                core.widget_dragging.store(false, Ordering::SeqCst);
+            });
+        });
+    }
+}
+
+#[tauri::command]
 fn quit(app: AppHandle) {
     app.exit(0);
 }
@@ -817,7 +1396,7 @@ pub fn run() {
                 }
                 let _ = app.emit("show-view", "settings");
             } else {
-                toggle_panel(app);
+                if cfg!(windows) { toggle_widget(app); } else { toggle_panel(app); }
             }
         }));
     }
@@ -827,20 +1406,29 @@ pub fn run() {
         .plugin(tauri_plugin_positioner::init())
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
-            get_state, update_settings, run_now, refresh_tools, install_tool, login_tool, submit_code, reopen_sign_in,
-            set_wake, set_autostart, open_log, show_guide, fit_panel, hide_panel, quit
+            get_state, update_settings, run_now, refresh_tools, install_tool, login_tool, submit_code, reopen_sign_in, fit_quota_widget,
+            set_wake, set_autostart, open_log, show_guide, fit_panel, hide_panel,
+            refresh_quota, set_widget_visible, set_widget_pinned, connect_claude_usage, reuse_claude_connection, connect_claude_web, close_claude_web, open_claude_usage, open_home, open_settings, drag_widget, quit
         ])
         .setup(move |app| {
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let config_file = app.path().app_config_dir()?.join("settings.json");
+            app.manage(claude_web::Client::new(app.path().app_config_dir()?.join("claude-web")));
             let log_dir = app.path().app_log_dir()?;
-            let settings: Settings = std::fs::read(&config_file).ok()
+            let mut settings: Settings = std::fs::read(&config_file).ok()
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+            if !settings.widget_pinned { settings.quota_widget = false; }
             let core = Arc::new(Core {
                 settings: Mutex::new(settings),
                 status: Mutex::new(HashMap::new()),
+                quotas: Mutex::new(HashMap::new()),
+                quota_refreshing: AtomicBool::new(false),
+                quota_last_refresh: AtomicI64::new(0),
+                widget_hotkey: AtomicBool::new(false),
+                widget_hidden_at: AtomicI64::new(0),
+                widget_dragging: AtomicBool::new(false),
                 running: AtomicBool::new(false),
                 progress: Mutex::new(None),
                 hidden_at: AtomicI64::new(0),
@@ -852,10 +1440,13 @@ pub fn run() {
             });
             app.manage(core.clone());
 
+            // Upgrade only an already connected Earlybolt status line.
+            if cfg!(windows) { claude_usage::upgrade_managed_bridge(); }
+
             if run_once {
                 let handle = app.handle().clone();
                 thread::spawn(move || {
-                    run_all(&handle, &core, "command line");
+                    run_all(&handle, &core, RunOrigin::CommandLine, None);
                     let log = std::fs::read_to_string(core.log_dir.join("ping.log")).unwrap_or_default();
                     let lines: Vec<&str> = log.lines().collect();
                     println!("{}", lines[lines.len().saturating_sub(6)..].join("\n"));
@@ -865,6 +1456,7 @@ pub fn run() {
             }
 
             platform::cleanup_legacy();
+            if cfg!(windows) { claude_web::start(app.handle()); }
 
             // Development only: start the Antigravity sign-in right away to test that flow
             if dev && std::env::var("EARLYBOLT_DEV_AGY_SIGN_IN").is_ok() {
@@ -880,7 +1472,10 @@ pub fn run() {
                     "open" => toggle_panel(app),
                     "run" => {
                         let (app, core) = (app.clone(), app.state::<Arc<Core>>().inner().clone());
-                        thread::spawn(move || run_all(&app, &core, "manual"));
+                        thread::spawn(move || run_all(&app, &core, RunOrigin::Manual, None));
+                    }
+                    "widget" => {
+                        toggle_widget(app);
                     }
                     "guide" => open_guide(app),
                     "quit" => app.exit(0),
@@ -889,15 +1484,57 @@ pub fn run() {
                 .on_tray_icon_event(|tray, event| {
                     tauri_plugin_positioner::on_tray_event(tray.app_handle(), &event);
                     if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        toggle_panel(tray.app_handle());
+                        if cfg!(windows) { toggle_widget(tray.app_handle()); } else { toggle_panel(tray.app_handle()); }
                     }
                 })
                 .build(app)?;
+
+            #[cfg(windows)]
+            {
+                let handle = app.handle().clone();
+                let registered = platform::watch_widget_hotkey(move || toggle_widget(&handle)).is_ok();
+                core.widget_hotkey.store(registered, Ordering::SeqCst);
+            }
+
+            if let Some(window) = app.get_webview_window("quota_widget") {
+                let handle = app.handle().clone();
+                window.on_window_event(move |event| {
+                    if let WindowEvent::Resized(_) = event {
+                        if let Some(window) = handle.get_webview_window("quota_widget") { constrain_popup(&window); }
+                    }
+                    if let WindowEvent::Focused(false) = event {
+                        let core = handle.state::<Arc<Core>>().inner().clone();
+                        let handle = handle.clone();
+                        thread::spawn(move || {
+                            // Windows can report lost focus while entering its native move loop.
+                            thread::sleep(Duration::from_millis(180));
+                            while core.widget_dragging.load(Ordering::SeqCst) || platform::widget_pointer_down() {
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                            let app = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                let pinned = core.settings.lock().unwrap().widget_pinned;
+                                if !pinned && !core.widget_dragging.load(Ordering::SeqCst) && !platform::widget_pointer_down() {
+                                    if let Some(w) = app.get_webview_window("quota_widget") {
+                                        if w.is_visible().unwrap_or(false) && !w.is_focused().unwrap_or(true) {
+                                            core.widget_hidden_at.store(Local::now().timestamp_millis(), Ordering::SeqCst);
+                                            apply_widget_visibility(&app, &core, false);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    }
+                });
+            }
 
             // Clicking outside closes the panel
             if let Some(w) = app.get_webview_window("panel") {
                 let handle = app.handle().clone();
                 w.on_window_event(move |e| {
+                    if let WindowEvent::Resized(_) = e {
+                        if let Some(window) = handle.get_webview_window("panel") { constrain_popup(&window); }
+                    }
                     if let WindowEvent::Focused(false) = e {
                         if let Some(w) = handle.get_webview_window("panel") {
                             let _ = w.hide();
@@ -908,6 +1545,10 @@ pub fn run() {
             }
 
             core.apply_power();
+            let show_widget = cfg!(windows) && core.settings.lock().unwrap().quota_widget;
+            if show_widget {
+                apply_widget_visibility(app.handle(), &core, true);
+            }
 
             // First launch: turn on launch-at-login and show the guide
             let first = !core.settings.lock().unwrap().first_run_done;
@@ -926,10 +1567,17 @@ pub fn run() {
             let handle = app.handle().clone();
             let c = core.clone();
             thread::spawn(move || {
+                {
+                    let settings = c.settings.lock().unwrap();
+                    c.log(&format!("scheduler started: version={}, enabled={}, next={}",
+                        handle.package_info().version, settings.enabled,
+                        next_slot(&settings).map(|slot| slot.format("%Y-%m-%d %H:%M").to_string()).unwrap_or_default()));
+                }
                 check_tools(&c, &platform::user_path());
                 let _ = handle.emit("changed", ());
                 loop {
                     tick(&handle, &c);
+                    refresh_quotas(handle.clone(), c.clone(), false);
                     thread::sleep(Duration::from_secs(20));
                 }
             });
@@ -937,7 +1585,8 @@ pub fn run() {
         })
         .build(tauri::generate_context!())
         .expect("failed to start Earlybolt")
-        .run(|_, e| {
+        .run(|app, e| {
+            if let tauri::RunEvent::Exit = e { claude_web::shutdown(app); }
             // A tray app keeps running after its windows close
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = e {
                 api.prevent_exit();

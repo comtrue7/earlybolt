@@ -1,11 +1,13 @@
 {
   "name": "earlybolt",
   "private": true,
-  "version": "1.0.1",
+  "version": "1.0.10",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",
-    "build": "tauri build"
+    "build": "tauri build",
+    "build:windows": "tauri build --bundles nsis -- --locked",
+    "test": "node --test scripts/*.test.cjs"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2"

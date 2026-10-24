@@ -22,13 +22,18 @@
   </ol>
   <p class="note">Earlybolt never sees or stores your password. Sign-in is handled by each vendor's official CLI; Earlybolt only asks that CLI to reply "ok".</p>
 
+  <h2>CLI pings and usage display</h2>
+  <p>Scheduled pings use the official CLI connected in Settings. The optional Claude web account connection only reads usage for the widget. It does not change how scheduled pings run. Use the same account for CLI and web usage.</p>
+  <p class="note">A successful ping and a fresh usage snapshot are separate. The widget can retain an earlier Claude Code snapshot until the terminal sends updated status information. The main screen identifies scheduled and manual CLI pings.</p>
+
   <h2>What is a 5-hour window?</h2>
   <p>These services limit usage per 5-hour window and per week. A window does not start at a fixed time — it starts <b>with your first message</b> and resets to 100% five hours later.</p>
+  <p class="note">A ping during an active window does not move its reset time to five hours from now. For example, a window resetting at 14:20 can keep that time after a successful 11:02 ping. The widget uses the reset time supplied by the provider.</p>
 
   <h2>Why ping early, and every 5 hours?</h2>
   <p>Start work at 9:00 and your first window opens at 9:00 and resets at <b>14:00</b>. Burn through it in the morning and you wait until mid-afternoon.</p>
   <p>Send a one-word "ok" at 6:00 and the window opens at 6:00 and resets at <b>11:00</b>. You get two hours at 100% from 9:00, then a fresh 100% at 11:00.</p>
-  <p>Earlybolt then pings <b>2 minutes after each window ends</b>, so the next window opens right away even if you step out for lunch or a meeting. Resets land at the same, predictable times every day. The 2-minute margin avoids a wasted ping just before a reset.</p>
+  <p>The default schedule sends a ping every 5 hours and 2 minutes. If the previous window has ended, the request helps start the next one. Manual use can shift a window away from the scheduled times.</p>
 
   <h2>Recommended schedule</h2>
   <p>First ping <b>3 hours before work</b> → first reset 2 hours into your day. For a 9:00 start:</p>
@@ -70,23 +75,28 @@
 <!-- 한국어 -->
 <div data-lang="ko">
   <h1>⚡ Earlybolt</h1>
-  <p class="muted">Claude · Codex · Grok · Antigravity 구독의 <b>5시간 사용량 창</b>을 내 일정에 맞춰 미리 열어, 필요할 때 리셋되게 해 주는 앱입니다. macOS와 Windows에서 동작합니다.</p>
+  <p class="muted">Claude와 Codex를 비롯한 AI 구독의 <b>5시간 사용량 창</b>을 내 일정에 맞춰 미리 시작하도록 돕는 앱입니다. macOS와 Windows에서 동작합니다.</p>
 
   <h2>시작하기</h2>
   <ol>
     <li>메뉴 막대(Mac) 또는 작업 표시줄 트레이(Windows)의 <b>⚡</b> 아이콘을 누릅니다.</li>
     <li><b>⚙ 설정</b>에서 쓰는 서비스 옆의 <b>설치</b>를 누릅니다. 각 회사의 공식 설치 프로그램을 실행합니다.</li>
-    <li><b>로그인</b>을 누르면 브라우저가 열립니다. 평소처럼 이메일·Google 계정으로 로그인하세요. 함께 뜨는 터미널 창은 로그인 후 닫아도 됩니다. <b>Antigravity</b>는 로그인 후 브라우저에 코드가 나오는데, Earlybolt의 입력칸에 60초 안에 붙여넣으세요(Windows는 터미널 창에).</li>
+    <li><b>로그인</b>을 누르면 브라우저가 열립니다. 평소처럼 이메일이나 Google 계정으로 로그인하세요. 함께 뜨는 터미널 창은 로그인 후 닫아도 됩니다. <b>Antigravity</b>는 로그인 후 브라우저에 코드가 나오는데, Earlybolt의 입력칸에 60초 안에 붙여넣으세요(Windows는 터미널 창에).</li>
   </ol>
   <p class="note">비밀번호는 Earlybolt가 보거나 저장하지 않습니다. 로그인은 각 회사의 공식 CLI가 처리하고, Earlybolt는 그 CLI에 "ok" 한 마디를 요청할 뿐입니다.</p>
 
+  <h2>CLI 자동 호출과 잔여량 조회</h2>
+  <p>예약 호출은 설정에서 연결한 각 서비스의 공식 CLI로 실행합니다. Claude 웹 계정 연결은 위젯의 잔여량 조회용이며 자동 호출 방식을 바꾸지 않습니다. CLI와 웹에서 같은 계정을 사용하세요.</p>
+  <p class="note">호출 성공과 사용량 수신은 별개입니다. Claude Code 상태 정보가 아직 오지 않았다면 위젯은 이전 수치를 표시할 수 있습니다. 메인 화면에서 최근 예약 호출 또는 수동 호출 결과를 확인하고, 위젯에서는 사용량 수신 시각을 확인하세요.</p>
+
   <h2>5시간 창이란?</h2>
   <p>각 서비스는 5시간 단위 한도와 주간 한도를 둡니다. 5시간 창은 정해진 시각이 아니라 <b>첫 메시지를 보낸 순간</b> 시작돼 5시간 뒤 100%로 리셋됩니다.</p>
+  <p class="note">진행 중인 구간에 다시 호출해도 초기화 시각을 현재 시각부터 5시간 뒤로 옮기지 않습니다. 예를 들어 초기화가 14:20이라면 11:02 호출에 성공해도 14:20이 유지될 수 있습니다. 초기화 시각은 서비스가 제공한 값을 위젯에 표시합니다.</p>
 
   <h2>왜 미리, 그리고 5시간마다 호출하나요?</h2>
   <p>9시에 일을 시작하면 첫 창은 9시에 열려 <b>14시</b>에 리셋됩니다. 오전에 다 쓰면 오후까지 기다려야 하죠.</p>
   <p>6시에 "ok" 한 마디를 미리 보내 두면 창이 6시에 열려 <b>11시</b>에 리셋됩니다. 9시부터 2시간 100%를 쓰고, 11시에 다시 100%를 받습니다.</p>
-  <p>이후 <b>창이 끝나고 2분 뒤마다</b> 호출해, 점심·회의로 자리를 비워도 다음 창이 바로 열립니다. 리셋 시각이 매일 같아 예측하기 쉽습니다. 2분 여유는 리셋 직전 헛호출을 막기 위함입니다.</p>
+  <p>기본 일정은 5시간 2분 간격입니다. 이전 구간이 끝난 상태라면 짧은 요청으로 다음 구간을 시작하도록 돕습니다. 수동 사용으로 시작 시각이 달라졌다면 예약 시각과 실제 초기화 시각은 다를 수 있습니다.</p>
 
   <h2>추천 일정</h2>
   <p>업무 시작 <b>3시간 전</b> 첫 호출 → 시작 2시간 뒤 첫 리셋. 9시 시작 기준:</p>
@@ -99,11 +109,11 @@
   </table>
   <p class="note">설정에서 업무 시작 시각을 바꾸면 추천 첫 호출 시각도 함께 바뀝니다. 하루 최대 4회(약 20시간)까지 — 5회째는 다음 날 첫 호출과 겹칩니다.</p>
 
-  <h2>항상 켜둔 기기 (맥미니 · 데스크톱)</h2>
+  <h2>항상 켜두는 맥미니와 데스크톱</h2>
   <p><b>맥미니</b> / <b>데스크톱</b>(기본값)을 고르세요. 켜져 있는 동안 시스템 잠자기만 막고(화면은 꺼져도 됨) 예약 시각에 호출합니다. 따로 설정할 것이 없습니다.</p>
   <p class="note">화면 없이 쓰는 맥미니라면 <i>시스템 설정 › 사용자 및 그룹 › 자동 로그인</i>을 켜 두세요. Earlybolt는 로그인된 세션에서 실행됩니다.</p>
 
-  <h2>노트북 (맥북 · Windows 노트북)</h2>
+  <h2>맥북과 Windows 노트북</h2>
   <p><b>맥북</b> / <b>노트북</b> 모드는 잠자기를 막지 않습니다. <b>자동 깨우기</b>를 누르면 호출 직전에 깨어납니다.</p>
   <ul>
     <li><b>Windows</b>: 호출마다 1분 전에 깨웁니다(작업 스케줄러). 일정을 바꾸면 자동으로 맞춰집니다. <i>전원 옵션 › 절전 › 절전 모드 해제 타이머 허용</i>이 켜져 있어야 합니다.</li>

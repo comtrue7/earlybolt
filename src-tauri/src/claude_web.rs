@@ -1,0 +1,293 @@
+//! Claude web-account usage through a normal browser and an Earlybolt-only profile.
+//! No browser or desktop cookie database, CLI credential, or conversation is read.
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::{Mutex, atomic::{AtomicBool, AtomicI64, Ordering}};
+use std::time::Duration;
+use tauri::{AppHandle, Emitter, Manager};
+
+#[cfg(test)]
+const USAGE_URL: &str = "https://claude.ai/settings/usage";
+
+pub struct Client {
+    directory: PathBuf,
+    enabled: AtomicBool,
+    snapshot: Mutex<Option<Value>>,
+    error: Mutex<Option<String>>,
+    refresh_requested: AtomicBool,
+    #[cfg(windows)]
+    browser: Mutex<Option<crate::claude_browser::Browser>>,
+    window_open: AtomicBool,
+    reopen_after: AtomicI64,
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    enabled: bool,
+    checked_at: Option<i64>,
+    error: Option<String>,
+    window_open: bool,
+}
+
+impl Client {
+    pub fn new(directory: PathBuf) -> Self {
+        let enabled = directory.join("enabled").is_file();
+        let snapshot = std::fs::read(directory.join("usage.json")).ok()
+            .filter(|bytes| bytes.len() < 32768)
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .and_then(|value| sanitize(&value).ok());
+        Self { directory, enabled: AtomicBool::new(enabled), snapshot: Mutex::new(snapshot), error: Mutex::new(None),
+            refresh_requested: AtomicBool::new(false), window_open: AtomicBool::new(false), reopen_after: AtomicI64::new(0),
+            #[cfg(windows)]
+            browser: Mutex::new(None) }
+    }
+
+    pub fn enabled(&self) -> bool { self.enabled.load(Ordering::SeqCst) }
+
+    pub fn snapshot(&self) -> Result<Value, String> {
+        let error = self.error.lock().unwrap().clone();
+        if error.as_deref().is_some_and(|e| e.contains("login required") || e.contains("Select a Claude")) {
+            return Err(error.unwrap());
+        }
+        self.snapshot.lock().unwrap().clone().filter(|value| value["checked_at"].as_i64()
+            .is_some_and(|checked| chrono::Utc::now().timestamp() - checked <= 900))
+            .ok_or_else(|| error.unwrap_or_else(|| "Claude web usage pending".into()))
+    }
+
+    pub fn status(&self) -> Status {
+        let enabled = self.enabled();
+        Status { enabled, checked_at: enabled.then(|| self.snapshot().ok().and_then(|v| v["checked_at"].as_i64())).flatten(),
+            error: self.error.lock().unwrap().clone(),
+            window_open: self.window_open.load(Ordering::SeqCst) }
+    }
+}
+
+#[cfg(test)]
+fn is_usage_page(url: &tauri::Url) -> bool {
+    url.scheme() == "https" && url.host_str() == Some("claude.ai") && url.path().trim_end_matches('/') == "/settings/usage"
+}
+
+fn sanitize(value: &Value) -> Result<Value, String> {
+    let now = chrono::Utc::now().timestamp();
+    let checked_at = value.get("checked_at").and_then(Value::as_i64).filter(|v| *v > 0 && *v <= now + 60)
+        .ok_or("Invalid Claude web usage timestamp")?;
+    let mut result = json!({"checked_at": checked_at, "source": "claude_web"});
+    let mut found = false;
+    for key in ["five_hour", "seven_day"] {
+        let Some(window) = value.get(key) else { continue };
+        let Some(used) = window.get("utilization").and_then(Value::as_f64).filter(|v| v.is_finite() && (0.0..=100.0).contains(v)) else { continue };
+        let Some(reset) = window.get("resets_at").and_then(Value::as_i64).filter(|v| *v > checked_at) else { continue };
+        result[key] = json!({"utilization": used, "resets_at": reset});
+        found = true;
+    }
+    if !found { return Err("Claude web usage windows unavailable".into()); }
+    if let Some(credits) = crate::reset_credits::Summary::claude(&value["reset_credits"]) {
+        result["reset_credits"] = serde_json::to_value(credits).map_err(|_| "Invalid Claude reset coupons")?;
+    }
+    Ok(result)
+}
+
+// Browser operations must never block the synchronous IPC/UI thread.
+pub async fn off_ui<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(work).await.map_err(|_| "Claude connection task failed".to_string())?
+}
+
+pub fn connect(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let client = app.state::<Client>();
+        let mut slot = client.browser.lock().unwrap();
+        if let Some(browser) = slot.as_mut() { browser.close()?; }
+        *slot = None;
+        let browser = crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), true)?;
+        *slot = Some(browser);
+        std::fs::write(client.directory.join("enabled"), b"1").map_err(|_| "Could not save Claude connection")?;
+        client.enabled.store(true, Ordering::SeqCst);
+        client.window_open.store(true, Ordering::SeqCst);
+        client.refresh_requested.store(true, Ordering::SeqCst);
+        *client.snapshot.lock().unwrap() = None;
+        let _ = std::fs::remove_file(client.directory.join("usage.json"));
+        *client.error.lock().unwrap() = Some("Claude web usage pending".into());
+        drop(slot);
+        let _ = app.emit("changed", ());
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    { let _ = app; Err("Claude browser connection is available on Windows".into()) }
+}
+
+pub fn close(app: &AppHandle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let client = app.state::<Client>();
+        let mut slot = client.browser.lock().unwrap();
+        if let Some(browser) = slot.as_mut() { browser.close()?; }
+        *slot = None;
+        client.window_open.store(false, Ordering::SeqCst);
+        client.reopen_after.store(chrono::Utc::now().timestamp() + 300, Ordering::SeqCst);
+        drop(slot);
+        let _ = app.emit("changed", ());
+    }
+    Ok(())
+}
+
+pub fn use_cli(app: &AppHandle) -> Result<(), String> {
+    let client = app.state::<Client>();
+    client.enabled.store(false, Ordering::SeqCst);
+    close(app)?;
+    match std::fs::remove_file(client.directory.join("enabled")) {
+        Ok(()) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+        Err(_) => return Err("Could not save the Claude Code connection preference".into()),
+    }
+    *client.error.lock().unwrap() = None;
+    Ok(())
+}
+
+pub fn shutdown(app: &AppHandle) {
+    let client = app.state::<Client>();
+    client.enabled.store(false, Ordering::SeqCst);
+    #[cfg(windows)]
+    { let browser = client.browser.lock().unwrap().take(); if let Some(mut browser) = browser { let _ = browser.close(); } }
+}
+
+pub fn refresh(app: &AppHandle) {
+    app.state::<Client>().refresh_requested.store(true, Ordering::SeqCst);
+}
+
+fn update_result(client: &Client, response: &Value) -> Result<bool, String> {
+    if response["status"] == "ready" {
+        let snapshot = sanitize(&response["snapshot"])?;
+        let mut current = client.snapshot.lock().unwrap();
+        let changed = current.as_ref() != Some(&snapshot);
+        if changed {
+            std::fs::write(client.directory.join("usage.json"), serde_json::to_vec(&snapshot).map_err(|_| "Invalid Claude usage")?)
+                .map_err(|_| "Could not save Claude usage")?;
+            *current = Some(snapshot);
+        }
+        drop(current);
+        let recovered = client.error.lock().unwrap().take().is_some();
+        return Ok(changed || recovered);
+    }
+    let message = match response["status"].as_str() {
+        Some("waiting") => "Claude web usage pending",
+        Some("login_required") => "Claude web login required",
+        Some("select_organization") => "Select a Claude organization on the usage page",
+        Some("rate_limited") => "Claude web rate limited; retry in five minutes",
+        Some("no_usage_windows") => "Claude web did not provide subscription usage windows",
+        _ => "Claude web usage request failed",
+    }.to_string();
+    let mut error = client.error.lock().unwrap();
+    let changed = error.as_ref() != Some(&message);
+    *error = Some(message);
+    Ok(changed)
+}
+
+pub fn start(app: &AppHandle) {
+    #[cfg(windows)]
+    {
+        let app = app.clone();
+        std::thread::spawn(move || loop {
+            let client = app.state::<Client>();
+            if client.enabled() {
+                let outcome = (|| -> Result<bool, String> {
+                    let mut slot = client.browser.lock().unwrap();
+                    if slot.as_mut().is_some_and(|browser| !browser.running()) {
+                        *slot = None;
+                        client.window_open.store(false, Ordering::SeqCst);
+                        client.reopen_after.store(chrono::Utc::now().timestamp() + 300, Ordering::SeqCst);
+                    }
+                    if slot.is_none() && chrono::Utc::now().timestamp() >= client.reopen_after.load(Ordering::SeqCst) {
+                        *slot = Some(crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), false)?);
+                    }
+                    let Some(browser) = slot.as_mut() else { return Ok(false) };
+                    let response = browser.collect(client.refresh_requested.swap(false, Ordering::SeqCst))?;
+                    let mut changed = update_result(&client, &response)?;
+                    if response["status"] == "ready" && browser.visible {
+                        browser.close()?;
+                        *slot = None;
+                        client.window_open.store(false, Ordering::SeqCst);
+                        client.reopen_after.store(chrono::Utc::now().timestamp() + 2, Ordering::SeqCst);
+                        changed = true;
+                    }
+                    Ok(changed)
+                })();
+                let changed = match outcome {
+                    Ok(changed) => changed,
+                    Err(message) => {
+                        client.reopen_after.store(chrono::Utc::now().timestamp() + 300, Ordering::SeqCst);
+                        let mut error = client.error.lock().unwrap();
+                        let changed = error.as_ref() != Some(&message);
+                        *error = Some(message);
+                        changed
+                    }
+                };
+                if changed { let _ = app.emit("changed", ()); }
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn connection_work_runs_off_the_calling_thread_and_returns_errors() {
+        let caller = std::thread::current().id();
+        let worker = tauri::async_runtime::block_on(off_ui(|| Ok(std::thread::current().id()))).unwrap();
+        assert_ne!(caller, worker);
+        assert_eq!(tauri::async_runtime::block_on(off_ui(|| Err::<(), _>("failure".into()))).unwrap_err(), "failure");
+    }
+    #[test]
+    fn stale_or_signed_out_web_snapshots_are_not_presented_as_connected() {
+        let directory = std::env::temp_dir().join(format!("earlybolt-web-snapshot-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let client = Client::new(directory.clone());
+        *client.snapshot.lock().unwrap() = Some(json!({"checked_at":chrono::Utc::now().timestamp()}));
+        assert!(client.snapshot().is_ok());
+        assert!(client.status().checked_at.is_none());
+        client.enabled.store(true, Ordering::SeqCst);
+        assert!(client.status().checked_at.is_some());
+        *client.error.lock().unwrap() = Some("Claude web login required".into());
+        assert!(client.snapshot().is_err());
+        *client.error.lock().unwrap() = None;
+        *client.snapshot.lock().unwrap() = Some(json!({"checked_at":chrono::Utc::now().timestamp()-901}));
+        assert!(client.snapshot().is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn only_the_exact_https_usage_page_is_collected() {
+        assert!(is_usage_page(&USAGE_URL.parse().unwrap()));
+        for url in ["https://claude.ai/chat/123", "https://claude.ai.evil.test/settings/usage", "http://claude.ai/settings/usage"] {
+            assert!(!is_usage_page(&url.parse().unwrap()));
+        }
+    }
+    #[test]
+    fn snapshot_copies_only_valid_usage_fields() {
+        let now = chrono::Utc::now().timestamp();
+        let clean = sanitize(&json!({"checked_at":now,"token":"DO-NOT-COPY","conversation":"PRIVATE",
+            "five_hour":{"utilization":0,"resets_at":now+300,"cookie":"DO-NOT-COPY"},
+            "seven_day":{"utilization":101,"resets_at":now+600}})).unwrap();
+        assert_eq!(clean["five_hour"]["utilization"], 0.0);
+        assert!(clean.get("seven_day").is_none());
+        assert!(!clean.to_string().contains("DO-NOT-COPY"));
+        assert!(!clean.to_string().contains("PRIVATE"));
+        assert!(sanitize(&json!({"checked_at":now,"five_hour":{"utilization":null}})).is_err());
+    }
+
+    #[test]
+    fn successful_recollection_clears_login_error_even_for_an_unchanged_snapshot() {
+        let directory = std::env::temp_dir().join(format!("earlybolt-reconnect-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let client = Client::new(directory.clone());
+        let now = chrono::Utc::now().timestamp();
+        let response = json!({"status":"ready","snapshot":{"checked_at":now,"five_hour":{"utilization":5,"resets_at":now+300}}});
+        update_result(&client, &response).unwrap();
+        *client.error.lock().unwrap() = Some("Claude web login required".into());
+        assert!(update_result(&client, &response).unwrap());
+        assert!(client.snapshot().is_ok());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}

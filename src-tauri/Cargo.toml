@@ -1,6 +1,6 @@
 [package]
 name = "earlybolt"
-version = "1.0.1"
+version = "1.0.10"
 description = "Start your AI subscription 5-hour usage windows on your schedule"
 edition = "2021"
 
@@ -23,7 +23,7 @@ serde_json = "1"
 chrono = "0.4"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Power"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Power", "Win32_Foundation", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_Networking_WinHttp"] }
 
 [profile.release]
 strip = true

@@ -18,11 +18,13 @@
     <div id="statusLine"></div>
     <div class="bar" id="bar"><div id="barFill"></div></div>
     <div id="summaryLine" class="small"></div>
+    <div id="lastCallLine" class="small muted"></div>
   </div>
 
   <div class="card" id="homeTools"></div>
 
   <div class="chips" id="chips"></div>
+  <p id="pingHint" class="hint explanation" data-i18n="pingHint"></p>
 
   <footer class="row">
     <button class="primary" id="runNow" data-i18n="pingNow" data-i18n-title="pingNowTip"></button>
@@ -42,6 +44,13 @@
 
   <h3 data-i18n="connections"></h3>
   <div class="card" id="connTools"></div>
+  <div class="row small" id="claudeWebRow" style="margin-top:8px">
+    <span class="grow muted" id="claudeWebState"></span>
+    <button class="mini" id="connectClaudeWeb">Claude 계정 연결</button>
+    <button class="mini" id="closeClaudeWeb" hidden>창 닫기</button>
+  </div>
+  <div class="hint" id="claudeWebError"></div>
+  <div class="hint explanation" data-i18n="connectionPurpose"></div>
 
   <h3 data-i18n="device"></h3>
   <div class="seg" id="mode">
@@ -68,6 +77,8 @@
 
   <h3 data-i18n="general"></h3>
   <label class="check"><input type="checkbox" id="autostart"> <span data-i18n="autostart"></span></label>
+  <label class="check" id="quotaWidgetRow"><input type="checkbox" id="quotaWidget"> <span data-i18n="quotaWidget"></span></label>
+  <div class="row" id="widgetAccess"><button class="mini" id="openWidget">잔여량 열기</button><span class="hint">Ctrl+Alt+Q</span></div>
   <label class="check" id="trayTimeRow"><input type="checkbox" id="trayTime"> <span data-i18n="trayTime"></span></label>
   <div class="grid">
     <label data-i18n="language"></label>

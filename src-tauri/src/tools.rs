@@ -21,7 +21,7 @@ fn argv(parts: &[&str]) -> Vec<String> {
 }
 
 pub fn all() -> Vec<Tool> {
-    vec![
+    let mut entries = vec![
         Tool {
             id: "claude",
             name: "Claude",
@@ -33,7 +33,7 @@ pub fn all() -> Vec<Tool> {
         },
         Tool {
             id: "codex",
-            name: "Codex",
+            name: "Codex A",
             light: vec![argv(&["codex", "exec", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\"", "$P"])],
             plain: vec![argv(&["codex", "exec", "--skip-git-repo-check", "$P"])],
             install_sh: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
@@ -63,5 +63,20 @@ pub fn all() -> Vec<Tool> {
             // No login subcommand: the browser sign-in opens on the first model call
             login: "agy -p ok",
         },
-    ]
+    ];
+    // On Windows both slots use independent CODEX_HOME profiles and account bindings.
+    if cfg!(windows) {
+        let b = Tool {
+            id: "codex_b",
+            name: "Codex B",
+            light: vec![argv(&["codex", "exec", "--skip-git-repo-check", "-c", "model_reasoning_effort=\"low\"", "$P"])],
+            plain: vec![argv(&["codex", "exec", "--skip-git-repo-check", "$P"])],
+            install_sh: "curl -fsSL https://chatgpt.com/codex/install.sh | sh",
+            install_ps1: "irm https://chatgpt.com/codex/install.ps1 | iex",
+            login: "codex login",
+        };
+        let pos = entries.iter().position(|tool| tool.id == "codex").unwrap_or(0);
+        entries.insert(pos + 1, b);
+    }
+    entries
 }
