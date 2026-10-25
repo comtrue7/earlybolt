@@ -10,7 +10,7 @@ Claude · Codex · Grok · Antigravity &nbsp;|&nbsp; macOS · Windows &nbsp;|&nb
 
 </div>
 
-## Windows fork 1.0.10
+## Windows fork 1.0.11
 
 현재 시각과 초기화까지 남은 시간을 보여주는 일반형과 미니멀형 위젯, Claude 연결 및 독립된 Codex A/B 계정을 지원합니다. 사용 방법과 빌드는 [한국어 안내](README_KO.md)를 참고하세요.
 

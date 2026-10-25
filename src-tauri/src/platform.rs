@@ -156,7 +156,7 @@ pub fn find_exe(name: &str, path: &str) -> Option<PathBuf> {
 
 // MARK: Running commands
 
-fn kill_tree(child: &mut Child) {
+pub(crate) fn kill_tree(child: &mut Child) {
     let pid = child.id().to_string();
     #[cfg(not(windows))]
     let _ = command("/usr/bin/pkill").args(["-TERM", "-P", &pid]).status();

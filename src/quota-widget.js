@@ -124,8 +124,17 @@ function quotaCell(w, weekly, waiting) {
 
 function claudeHelpText() {
   const existing = state?.tools?.some(t => t.id === 'claude' && t.logged_in === true) || state?.claude_connection?.configured;
-  const prefix = existing ? '기존 Claude Code 연결을 사용할 수 있습니다. 다시 로그인할 필요 없이 기존 연결 사용을 누르세요.\n터미널에서 사용량 응답을 받으면 위젯이 갱신됩니다.\n\n' : '';
+  const prefix = existing ? '기존 Claude Code 연결을 사용할 수 있습니다. 다시 로그인할 필요 없이 기존 연결 사용을 누르세요.\n위젯을 열 때와 5분마다 CLI에서 사용량을 직접 조회합니다. 채팅 입력은 필요하지 않습니다.\n\n' : '';
   return prefix + '웹 계정 연결은 잔여량 조회용입니다. 예약 호출은 설정에서 로그인한 Claude Code CLI로 실행합니다.\n데스크톱 및 웹의 잔여량을 확인하려면 웹 계정 연결을 선택하세요.\n일반 Edge 또는 Chrome의 전용 창에서 처음 한 번 로그인하고 수락까지 마쳐주세요.\n세션을 PC에 저장하고 사용량을 자동 갱신합니다.\n로그아웃하거나 세션이 만료되면 다시 로그인해야 합니다.';
+}
+
+function claudeRefreshError(code) {
+  if (!code) return '';
+  if (code === 'CLAUDE_CLI_MISSING') return 'Claude Code 설치를 확인하세요.';
+  if (code === 'CLAUDE_PLAN_USAGE_UNAVAILABLE') return 'Claude 구독 계정의 CLI 로그인 상태를 확인하세요.';
+  if (code === 'CLAUDE_USAGE_TIMEOUT') return '사용량 조회 시간이 초과됐습니다. 연결을 확인하면 자동으로 다시 조회합니다.';
+  if (code.startsWith('CLAUDE_USAGE_')) return '사용량 조회에 실패했습니다. Claude Code를 업데이트하고 CLI 로그인 상태를 확인하세요.';
+  return code;
 }
 
 function claudeWebStatus() {
@@ -156,12 +165,12 @@ function renderAccount({ id, letter, name, cli }) {
   const visible = accountError || signingIn ? null : q;
   const hasData = !!(visible?.five_hour || visible?.weekly);
   const compact = !!state?.widget_compact;
-  const awaitingUsage = id === 'claude' && hasData && q.source === 'claude_code'
+  const awaitingUsage = id === 'claude' && hasData && ['claude_code', 'claude_cli'].includes(q.source)
     && t?.result?.ok && Number.isFinite(q.checked_at) && t.result.at > q.checked_at;
   const web = state?.claude_web;
   const configured = !!web?.enabled || !!state?.claude_connection?.configured;
   const cliConnected = id === 'claude' && (t?.logged_in === true || state?.claude_connection?.configured);
-  let status = hasData ? (id === 'claude' ? (q.source === 'claude_code' ? 'Claude Code' : web?.enabled ? '웹 계정' : 'Claude Code') : q.account_email || `계정 ${letter}`) : '확인 중';
+  let status = hasData ? (id === 'claude' ? (q.source === 'claude_cli' ? 'CLI 자동 조회' : q.source === 'claude_code' ? 'Claude Code' : web?.enabled ? '웹 계정' : 'Claude Code') : q.account_email || `계정 ${letter}`) : '확인 중';
   if (id === 'claude' && hasData && (state?.now || Date.now() / 1000) - q.checked_at > 3600) status = '이전 사용량';
   if (awaitingUsage) status = '새 수치 대기';
   if (id === 'claude' && !hasData) {
@@ -171,6 +180,8 @@ function renderAccount({ id, letter, name, cli }) {
   else if (id !== 'claude' && t?.installed === false) status = `${cli} 미설치`;
   else if (id !== 'claude' && !hasData && t?.logged_in === false) status = '로그인 필요';
   else if (q?.error) status = '조회 실패';
+  if (id === 'claude' && q?.refresh_error) status = '이전값 / 재시도';
+  if (id === 'claude' && !hasData && q?.error?.startsWith('CLAUDE_')) status = '조회 확인 필요';
   if (accountError) status = q.error.startsWith('CODEX_DUPLICATE_ACCOUNT') ? '같은 계정 연결됨'
     : q.error.startsWith('CODEX_ACCOUNT_MISMATCH') ? '계정 확인 필요' : '로그인 필요';
   if (signingIn) status = '로그인 중';
@@ -178,9 +189,9 @@ function renderAccount({ id, letter, name, cli }) {
     ? `<button class="connect" id="connectClaude" title="기존 Claude Code 연결 또는 데스크톱 및 웹 사용량 연결을 관리합니다">${hasData || cliConnected ? '연결 관리' : '계정 연결'}</button>`
     : id !== 'claude' && t?.installed !== false
       ? `<button class="connect" id="connectCodex${letter}" ${signingIn ? 'disabled' : ''} title="${name}에 사용할 계정을 별도로 연결합니다. Codex 앱에서 계정을 바꿔도 이 연결은 유지됩니다.">${signingIn ? '로그인 중' : hasData ? '계정 변경' : '계정 연결'}</button>` : '';
-  const detail = [q?.account_email, q?.account_plan, q?.error || status,
+  const detail = [q?.account_email, q?.account_plan, id === 'claude' ? claudeRefreshError(q?.refresh_error || q?.error) || status : q?.error || status,
     hasData && Number.isFinite(q.checked_at) ? `사용량 수신 ${shortDate(q.checked_at, true)}` : '',
-    awaitingUsage ? `최근 CLI 호출 ${shortDate(t.result.at, true)} 성공. 현재 숫자는 이전에 받은 값이며 터미널에서 새 상태 정보가 오면 갱신됩니다.` : ''].filter(Boolean).join('\n');
+    awaitingUsage ? `최근 CLI 호출 ${shortDate(t.result.at, true)} 성공. 현재 숫자는 이전에 받은 값이며 새 사용량을 자동 조회합니다.` : ''].filter(Boolean).join('\n');
   const coupon = couponMarkup(id, visible?.reset_credits, compact);
   $(`quota${letter}`).classList.toggle('has-data', hasData);
   $(`quota${letter}`).innerHTML = `<div class="account-name" title="${esc(detail)}"><div><span class="account-dot ${letter}"></span><strong>${name}</strong></div><span class="state" title="${esc(detail)}">${esc(status)}</span>${connect}${compact ? coupon : ''}</div>${quotaCell(visible?.five_hour, false, id === 'claude' && configured)}${quotaCell(visible?.weekly, true, id === 'claude' && configured)}${compact ? '' : coupon}`;

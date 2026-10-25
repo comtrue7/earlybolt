@@ -3,6 +3,7 @@ mod tools;
 mod codex_account;
 mod reset_credits;
 mod claude_usage;
+mod claude_query;
 mod claude_web;
 #[cfg(windows)]
 mod claude_browser;
@@ -147,6 +148,7 @@ struct QuotaStatus {
     weekly: Option<QuotaWindow>,
     checked_at: Option<i64>,
     error: Option<String>,
+    refresh_error: Option<String>,
     account_email: Option<String>,
     account_plan: Option<String>,
     reset_credits: Option<reset_credits::Summary>,
@@ -198,7 +200,7 @@ fn parse_claude_quota(response: &serde_json::Value) -> Result<QuotaStatus, Strin
     let window = |key: &str| -> Option<QuotaWindow> {
         let w = response.get(key)?;
         let used = w.get("utilization")?.as_f64()?;
-        if !used.is_finite() { return None; }
+        if !used.is_finite() || !(0.0..=100.0).contains(&used) { return None; }
         let resets_at = w.get("resets_at").and_then(|v| {
             v.as_i64().or_else(|| v.as_str()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
@@ -211,7 +213,8 @@ fn parse_claude_quota(response: &serde_json::Value) -> Result<QuotaStatus, Strin
     let status = QuotaStatus {
         five_hour: window("five_hour"), weekly: window("seven_day"),
         checked_at: Some(checked_at), reset_credits: reset_credits::Summary::claude(&response["reset_credits"]),
-        source: response["source"].as_str().map(String::from), ..Default::default()
+        source: response["source"].as_str().map(String::from),
+        refresh_error: response["refresh_error"].as_str().map(String::from), ..Default::default()
     };
     if status.five_hour.is_none() && status.weekly.is_none() {
         return Err("Claude did not provide subscription usage windows".into());
@@ -319,22 +322,23 @@ fn read_claude_limits(app: &AppHandle) -> Result<serde_json::Value, String> {
         match web.snapshot().and_then(|data| parse_claude_quota(&data).map(|_| data)) {
             Ok(data) => return Ok(data),
             Err(error) => {
-                return claude_usage::read_limits().and_then(|mut data| {
+                return app.state::<claude_usage::Client>().snapshot().and_then(|data| {
                     parse_claude_quota(&data).map_err(|_| error.clone())?;
-                    data["source"] = serde_json::json!("claude_code");
                     Ok(data)
                 }).map_err(|_| error);
             }
         }
     }
-    claude_usage::read_limits().map(|mut data| { data["source"] = serde_json::json!("claude_code"); data })
+    app.state::<claude_usage::Client>().snapshot()
 }
 
 fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
     if !cfg!(windows) { return; }
     let now = Local::now().timestamp();
-    if !force && now - core.quota_last_refresh.load(Ordering::SeqCst) < 300 { return; }
+    let reset_due = !app.state::<claude_web::Client>().enabled() && app.state::<claude_usage::Client>().reset_due(now);
+    if !force && !reset_due && now - core.quota_last_refresh.load(Ordering::SeqCst) < 300 { return; }
     if core.quota_refreshing.swap(true, Ordering::SeqCst) { return; }
+    core.quota_refresh_after_ping.store(false, Ordering::SeqCst);
     if force { claude_web::refresh(&app); }
     core.quota_last_refresh.store(now, Ordering::SeqCst);
     thread::spawn(move || {
@@ -347,6 +351,10 @@ fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
                 status.map_or(0, |s| s.account_generation)
             };
             let result = if id == "claude" {
+                let web = app.state::<claude_web::Client>();
+                if !web.enabled() || web.snapshot().and_then(|value| parse_claude_quota(&value)).is_err() {
+                    app.state::<claude_usage::Client>().refresh(&path, &core.log_dir);
+                }
                 read_claude_limits(&app).and_then(|data| parse_claude_quota(&data))
             } else {
                 platform::read_codex_limits(id, &path, &core.log_dir, Duration::from_secs(18)).and_then(|data| parse_quota(&data))
@@ -378,6 +386,9 @@ fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
         }
         core.quota_refreshing.store(false, Ordering::SeqCst);
         let _ = app.emit("changed", ());
+        if core.quota_refresh_after_ping.swap(false, Ordering::SeqCst) {
+            refresh_quotas(app, core, true);
+        }
     });
 }
 
@@ -417,6 +428,7 @@ struct Core {
     status: Mutex<HashMap<String, ToolStatus>>,
     quotas: Mutex<HashMap<String, QuotaStatus>>,
     quota_refreshing: AtomicBool,
+    quota_refresh_after_ping: AtomicBool,
     quota_last_refresh: AtomicI64,
     widget_hotkey: AtomicBool,
     widget_hidden_at: AtomicI64,
@@ -683,6 +695,8 @@ fn run_all(app: &AppHandle, core: &Arc<Core>, origin: RunOrigin, scheduled_for: 
     *core.progress.lock().unwrap() = None;
     check_tools(core, &path);
     core.running.store(false, Ordering::SeqCst);
+    // A ping can finish while another refresh is in flight. Query again after it completes.
+    core.quota_refresh_after_ping.store(true, Ordering::SeqCst);
     refresh_quotas(app.clone(), core.clone(), true);
 
     if !failed.is_empty() {
@@ -1273,6 +1287,8 @@ async fn reuse_claude_connection(app: AppHandle) -> Result<(), String> {
     claude_web::off_ui(move || {
         claude_usage::install(&claude_usage::config_dir())?;
         claude_web::use_cli(&app)?;
+        let core = app.state::<Arc<Core>>().inner().clone();
+        refresh_quotas(app.clone(), core, true);
         let _ = app.emit("changed", ());
         Ok(())
     }).await
@@ -1416,6 +1432,7 @@ pub fn run() {
 
             let config_file = app.path().app_config_dir()?.join("settings.json");
             app.manage(claude_web::Client::new(app.path().app_config_dir()?.join("claude-web")));
+            app.manage(claude_usage::Client::default());
             let log_dir = app.path().app_log_dir()?;
             let mut settings: Settings = std::fs::read(&config_file).ok()
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1425,6 +1442,7 @@ pub fn run() {
                 status: Mutex::new(HashMap::new()),
                 quotas: Mutex::new(HashMap::new()),
                 quota_refreshing: AtomicBool::new(false),
+                quota_refresh_after_ping: AtomicBool::new(false),
                 quota_last_refresh: AtomicI64::new(0),
                 widget_hotkey: AtomicBool::new(false),
                 widget_hidden_at: AtomicI64::new(0),

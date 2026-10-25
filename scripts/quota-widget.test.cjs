@@ -293,7 +293,7 @@ test('a successful CLI ping newer than its usage snapshot waits for actual data'
     tools:[{id:'claude',installed:true,logged_in:true,result:{ok:true,at:now-60}}]
   });
   assert.match(elements.get('quotaC').innerHTML, /새 수치 대기/);
-  assert.match(elements.get('quotaC').innerHTML, /터미널에서 새 상태 정보/);
+  assert.match(elements.get('quotaC').innerHTML, /새 사용량을 자동 조회/);
   assert.match(elements.get('quotaC').innerHTML, /99%/);
   assert.match(elements.get('quotaC').innerHTML, /사용량 수신/);
 });
@@ -319,6 +319,51 @@ test('clock advances each second without issuing provider refresh requests', asy
   timers.find(timer=>timer.ms===1000).listener();
   assert.equal(elements.get('currentTime').textContent,'11:00:02');
   assert.equal(calls.filter(([name])=>name==='refresh_quota').length,0);
+});
+
+test('Claude direct query replaces the old five-hour reset without a chat message', async () => {
+  const now = 1_800_000_000;
+  const data = {now,quotas:{claude:{source:'claude_code',checked_at:now-1000,
+    five_hour:{remaining_percent:99,resets_at:now+60}}},tools:[{id:'claude',logged_in:true}]};
+  const {elements,events,calls} = await widget(data);
+  data.quotas.claude = {source:'claude_cli',checked_at:now,
+    five_hour:{remaining_percent:83,resets_at:now+14400}};
+  await events.changed();
+  assert.match(elements.get('quotaC').innerHTML,/CLI 자동 조회/);
+  assert.match(elements.get('quotaC').innerHTML,/83%/);
+  assert.match(elements.get('quotaC').innerHTML,/4시간/);
+  assert.doesNotMatch(elements.get('quotaC').innerHTML,/99%|새 수치 대기/);
+  assert.ok(!calls.some(([name])=>name==='ping_now'||name==='login_tool'));
+});
+
+test('Claude query failure identifies cached figures instead of claiming a fresh update', async () => {
+  const now = 1_800_000_000;
+  const {elements} = await widget({now,quotas:{claude:{source:'claude_cli',checked_at:now-600,
+    refresh_error:'CLAUDE_USAGE_TIMEOUT',five_hour:{remaining_percent:81,resets_at:now+1200}}},tools:[]});
+  assert.match(elements.get('quotaC').innerHTML,/이전값 \/ 재시도/);
+  assert.match(elements.get('quotaC').innerHTML,/조회 시간이 초과/);
+  assert.match(elements.get('quotaC').innerHTML,/81%/);
+});
+
+test('rendered countdown advances while idle and after sleep without making up a new reset', async () => {
+  const now=1_800_000_000;
+  const {document,context,timers,calls} = await widget({now,quotas:{},tools:[]});
+  const value={textContent:''}, label={textContent:''};
+  let expired=false;
+  document.querySelectorAll = () => [{dataset:{resetAt:String(now+3600)},
+    querySelector:selector=>selector==='.remaining-value'?value:label,
+    classList:{toggle(name,on){expired=on;}}}];
+  const tick=timers.find(timer=>timer.ms===1000).listener;
+  vm.runInContext('stateReceivedAt -= 60000',context);
+  tick();
+  assert.equal(value.textContent,'59분');
+  assert.equal(label.textContent,'남음');
+  vm.runInContext('stateReceivedAt -= 3600000',context);
+  tick();
+  assert.equal(value.textContent,'갱신 대기');
+  assert.equal(expired,true);
+  assert.equal(label.textContent,'');
+  assert.ok(!calls.some(([name])=>name==='refresh_quota'));
 });
 
 test('minimal view is persisted and keeps coupon details available without a full row', async () => {
