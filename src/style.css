@@ -26,6 +26,8 @@
 }
 * { box-sizing: border-box; }
 html, body { margin: 0; background: var(--bg); color: var(--fg); overflow: hidden; }
+/* Settings can be taller than a small screen */
+body { height: 100vh; overflow-y: auto; }
 body {
   font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif;
   -webkit-user-select: none; user-select: none;
@@ -139,4 +141,5 @@ input.code {
 .guide [data-lang] { display: none; }
 .guide [data-lang].show { display: block; }
 html.scroll, html.scroll body { overflow: auto; }
-.account-hint { padding:0 10px 8px 40px; overflow-wrap:anywhere; }
+.account-hint { margin-top:-3px; padding:0 0 8px 31px; overflow-wrap:anywhere; white-space:normal; }
+.account-hint .row { margin-top:2px; }

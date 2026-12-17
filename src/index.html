@@ -44,12 +44,13 @@
 
   <h3 data-i18n="connections"></h3>
   <div class="card" id="connTools"></div>
-  <div class="row small" id="claudeWebRow" style="margin-top:8px">
-    <span class="grow muted" id="claudeWebState"></span>
-    <button class="mini" id="connectClaudeWeb">Claude 계정 연결</button>
-    <button class="mini" id="closeClaudeWeb" hidden>창 닫기</button>
+  <div class="grid" id="webBrowserRow" style="margin-top:8px">
+    <label data-i18n="webBrowser"></label>
+    <div class="seg small-seg" id="webBrowser">
+      <button data-browser="chrome">Chrome</button>
+      <button data-browser="edge">Edge</button>
+    </div>
   </div>
-  <div class="hint" id="claudeWebError"></div>
   <div class="hint explanation" data-i18n="connectionPurpose"></div>
 
   <h3 data-i18n="device"></h3>

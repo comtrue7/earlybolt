@@ -7,6 +7,9 @@ pub struct Credit {
     pub expires_at: Option<i64>,
     pub expiry_label: Option<String>,
     pub no_expiry: bool,
+    /// Which limit the reset refills, as the service names it (Claude only)
+    #[serde(default)]
+    pub kind_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -24,6 +27,7 @@ impl Summary {
                 expires_at: row["expiresAt"].as_i64().filter(|v| *v > 0),
                 expiry_label: None,
                 no_expiry: row.get("expiresAt").is_some_and(Value::is_null),
+                kind_label: None,
             }).collect());
         Some(Self { available_count: count, credits })
     }
@@ -38,6 +42,7 @@ impl Summary {
                 expiry_label: row["expiry_label"].as_str().map(|s| s.chars().filter(|c| !c.is_control()).take(140).collect::<String>())
                     .filter(|s| !s.is_empty()),
                 no_expiry: row["no_expiry"].as_bool() == Some(true),
+                kind_label: row["kind_label"].as_str().and_then(crate::claude_usage::clean_label),
             }).collect());
         Some(Self { available_count: count, credits })
     }
@@ -81,9 +86,10 @@ mod tests {
     #[test]
     fn claude_copies_only_count_and_safe_expiry_labels() {
         let summary = Summary::claude(&json!({"available_count":1,"token":"PRIVATE","credits":[{
-            "expires_at":1900000000i64,"expiry_label":"2026년 10월 30일 만료","cookie":"PRIVATE"
+            "expires_at":1900000000i64,"expiry_label":"2026년 10월 30일 만료","cookie":"PRIVATE","kind_label":"Fable 리셋"
         }]})).unwrap();
         assert_eq!(summary.available_count, 1);
+        assert_eq!(summary.credits.as_ref().unwrap()[0].kind_label.as_deref(), Some("Fable 리셋"));
         assert!(!serde_json::to_string(&summary).unwrap().contains("PRIVATE"));
         assert!(Summary::claude(&json!({"available_count":null})).is_none());
     }

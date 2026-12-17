@@ -107,6 +107,35 @@ test('Claude reset coupons include the count and individual expiration dates', a
   assert.ok(calls.every(call => call.options.method === 'GET'));
 });
 
+test('current Korean labels, a count beside the heading and Fable limits are read', async () => {
+  const fixture = resetsFixture({headingText:'한도 리셋', coupons:[{label:'Fable 리셋\n5시간 한도까지 채웁니다\n2027년 3월 9일 오후 4:59 만료'}]});
+  const offer = fixture.heading.parentElement;
+  offer.querySelectorAll('button')[0].innerText = '무료로 리셋';
+  fixture.heading.parentElement = {innerText:'한도 리셋\n1개 사용 가능', parentElement:offer, querySelectorAll: selector => selector.startsWith('h1') ? [fixture.heading] : []};
+  const {result} = await run({resetSection:fixture, usage:{
+    five_hour:{utilization:10, resets_at:new Date(Date.now()+3600000).toISOString()},
+    limits:[{kind:'session',percent:10},{kind:'weekly_scoped',percent:72,resets_at:'2027-01-01T00:00:00Z',scope:{model:{display_name:'Fable',secret:'DO-NOT-COPY'}}}]
+  }});
+  const {reset_credits:coupons, model_limits:models} = result.snapshot;
+  assert.equal(coupons.available_count, 1);
+  assert.equal(coupons.credits[0].kind_label, 'Fable 리셋');
+  assert.match(coupons.credits[0].expiry_label, /3월 9일/);
+  assert.deepEqual(models, [{display_name:'Fable', utilization:72, resets_at:Date.parse('2027-01-01T00:00:00Z')/1000}]);
+  assert.doesNotMatch(JSON.stringify(result), /DO-NOT-COPY/);
+});
+
+test('switching the organization reloads usage instead of keeping the other one', async () => {
+  const organizations = [{uuid: orgA, name: 'Personal', capabilities: ['chat']}, {uuid: orgB, name: 'Example Team', capabilities: ['chat']}];
+  const {calls, result, context} = await run({organizations, cookie: 'lastActiveOrg=' + orgA});
+  assert.equal(result.snapshot.organization, 'Personal');
+  assert.equal(result.multiple_organizations, true);
+  context.document.cookie = 'lastActiveOrg=' + orgB;
+  assert.equal(JSON.parse(vm.runInContext(source, context)).status, 'waiting');
+  await new Promise(setImmediate);
+  assert.equal(JSON.parse(vm.runInContext(source, context)).snapshot.organization, 'Example Team');
+  assert.equal(calls.length, 4);
+});
+
 test('Claude no coupons and unreadable coupons remain distinct', async () => {
   const empty = await run({resetSection:resetsFixture({headingText:'제한 초기화', empty:true})});
   assert.equal(empty.result.snapshot.reset_credits.available_count, 0);

@@ -2,7 +2,7 @@
 //! No browser or desktop cookie database, CLI credential, or conversation is read.
 use serde::Serialize;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, atomic::{AtomicBool, AtomicI64, Ordering}};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -10,12 +10,33 @@ use tauri::{AppHandle, Emitter, Manager};
 #[cfg(test)]
 const USAGE_URL: &str = "https://claude.ai/settings/usage";
 
+/// One isolated browser profile and snapshot per Claude account.
+pub struct Clients([Client; 2]);
+
+impl Clients {
+    /// The personal account keeps its original folder, so an existing connection stays valid.
+    pub fn new(root: &Path) -> Self {
+        Self([Client::new(root.join("claude-web")), Client::new(root.join("claude-web-b"))])
+    }
+    pub fn get(&self, id: &str) -> &Client { &self.0[usize::from(id == "claude_b")] }
+}
+
+/// Edge keeps the folder used before the browser could be chosen, so its sign-in stays valid.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn profile_folder(browser: &str) -> &'static str {
+    if browser == "chrome" { "browser-profile-chrome" } else { "browser-profile" }
+}
+
 pub struct Client {
     directory: PathBuf,
     enabled: AtomicBool,
+    /// The browser this account signed in with. A changed setting applies from the next connection.
+    browser_name: Mutex<String>,
     snapshot: Mutex<Option<Value>>,
     error: Mutex<Option<String>>,
     refresh_requested: AtomicBool,
+    /// The signed-in web account has more than one organization, e.g. personal and company
+    multiple_organizations: AtomicBool,
     #[cfg(windows)]
     browser: Mutex<Option<crate::claude_browser::Browser>>,
     window_open: AtomicBool,
@@ -28,17 +49,23 @@ pub struct Status {
     checked_at: Option<i64>,
     error: Option<String>,
     window_open: bool,
+    multiple_organizations: bool,
+    organization: Option<String>,
+    browser: String,
 }
 
 impl Client {
     pub fn new(directory: PathBuf) -> Self {
-        let enabled = directory.join("enabled").is_file();
+        // The marker holds the browser name; older versions wrote "1" and preferred Edge.
+        let marker = std::fs::read_to_string(directory.join("enabled")).ok();
+        let browser_name = if marker.as_deref() == Some("chrome") { "chrome" } else { "edge" };
+        let enabled = marker.is_some();
         let snapshot = std::fs::read(directory.join("usage.json")).ok()
             .filter(|bytes| bytes.len() < 32768)
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|value| sanitize(&value).ok());
-        Self { directory, enabled: AtomicBool::new(enabled), snapshot: Mutex::new(snapshot), error: Mutex::new(None),
-            refresh_requested: AtomicBool::new(false), window_open: AtomicBool::new(false), reopen_after: AtomicI64::new(0),
+        Self { directory, enabled: AtomicBool::new(enabled), browser_name: Mutex::new(browser_name.into()), snapshot: Mutex::new(snapshot), error: Mutex::new(None),
+            refresh_requested: AtomicBool::new(false), multiple_organizations: AtomicBool::new(false), window_open: AtomicBool::new(false), reopen_after: AtomicI64::new(0),
             #[cfg(windows)]
             browser: Mutex::new(None) }
     }
@@ -57,7 +84,10 @@ impl Client {
 
     pub fn status(&self) -> Status {
         let enabled = self.enabled();
-        Status { enabled, checked_at: enabled.then(|| self.snapshot().ok().and_then(|v| v["checked_at"].as_i64())).flatten(),
+        let snapshot = enabled.then(|| self.snapshot().ok()).flatten();
+        Status { enabled, browser: self.browser_name.lock().unwrap().clone(), checked_at: snapshot.as_ref().and_then(|v| v["checked_at"].as_i64()),
+            organization: snapshot.as_ref().and_then(|v| v["organization"].as_str().map(String::from)),
+            multiple_organizations: self.multiple_organizations.load(Ordering::SeqCst),
             error: self.error.lock().unwrap().clone(),
             window_open: self.window_open.load(Ordering::SeqCst) }
     }
@@ -85,6 +115,11 @@ fn sanitize(value: &Value) -> Result<Value, String> {
     if let Some(credits) = crate::reset_credits::Summary::claude(&value["reset_credits"]) {
         result["reset_credits"] = serde_json::to_value(credits).map_err(|_| "Invalid Claude reset coupons")?;
     }
+    let models = crate::claude_usage::model_limits(&value["model_limits"]);
+    if !models.is_empty() { result["model_limits"] = json!(models); }
+    if let Some(name) = value["organization"].as_str().and_then(crate::claude_usage::clean_label) {
+        result["organization"] = json!(name);
+    }
     Ok(result)
 }
 
@@ -93,16 +128,18 @@ pub async fn off_ui<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> 
     tauri::async_runtime::spawn_blocking(work).await.map_err(|_| "Claude connection task failed".to_string())?
 }
 
-pub fn connect(app: &AppHandle) -> Result<(), String> {
+pub fn connect(app: &AppHandle, id: &str, preferred: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let client = app.state::<Client>();
+        let clients = app.state::<Clients>();
+        let client = clients.get(id);
         let mut slot = client.browser.lock().unwrap();
         if let Some(browser) = slot.as_mut() { browser.close()?; }
         *slot = None;
-        let browser = crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), true)?;
+        let (browser, name) = crate::claude_browser::Browser::start(&client.directory, preferred, true)?;
         *slot = Some(browser);
-        std::fs::write(client.directory.join("enabled"), b"1").map_err(|_| "Could not save Claude connection")?;
+        *client.browser_name.lock().unwrap() = name.into();
+        std::fs::write(client.directory.join("enabled"), name).map_err(|_| "Could not save Claude connection")?;
         client.enabled.store(true, Ordering::SeqCst);
         client.window_open.store(true, Ordering::SeqCst);
         client.refresh_requested.store(true, Ordering::SeqCst);
@@ -114,13 +151,14 @@ pub fn connect(app: &AppHandle) -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(windows))]
-    { let _ = app; Err("Claude browser connection is available on Windows".into()) }
+    { let _ = (app, id, preferred); Err("Claude browser connection is available on Windows".into()) }
 }
 
-pub fn close(app: &AppHandle) -> Result<(), String> {
+pub fn close(app: &AppHandle, id: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
-        let client = app.state::<Client>();
+        let clients = app.state::<Clients>();
+        let client = clients.get(id);
         let mut slot = client.browser.lock().unwrap();
         if let Some(browser) = slot.as_mut() { browser.close()?; }
         *slot = None;
@@ -132,10 +170,11 @@ pub fn close(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-pub fn use_cli(app: &AppHandle) -> Result<(), String> {
-    let client = app.state::<Client>();
+pub fn use_cli(app: &AppHandle, id: &str) -> Result<(), String> {
+    let clients = app.state::<Clients>();
+    let client = clients.get(id);
     client.enabled.store(false, Ordering::SeqCst);
-    close(app)?;
+    close(app, id)?;
     match std::fs::remove_file(client.directory.join("enabled")) {
         Ok(()) => {},
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
@@ -145,21 +184,43 @@ pub fn use_cli(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+/// Close the hidden browsers on exit. A slow browser must not keep the app's windows on screen,
+/// so both accounts close in parallel and the wait is bounded.
 pub fn shutdown(app: &AppHandle) {
-    let client = app.state::<Client>();
-    client.enabled.store(false, Ordering::SeqCst);
+    for client in &app.state::<Clients>().0 { client.enabled.store(false, Ordering::SeqCst); }
     #[cfg(windows)]
-    { let browser = client.browser.lock().unwrap().take(); if let Some(mut browser) = browser { let _ = browser.close(); } }
+    {
+        let (done, finished) = std::sync::mpsc::channel();
+        for id in crate::claude_usage::IDS {
+            let (app, done) = (app.clone(), done.clone());
+            std::thread::spawn(move || {
+                let browser = app.state::<Clients>().get(id).browser.lock().unwrap().take();
+                if let Some(mut browser) = browser { let _ = browser.close(); }
+                let _ = done.send(());
+            });
+        }
+        let deadline = std::time::Instant::now() + Duration::from_secs(6);
+        for _ in crate::claude_usage::IDS {
+            if finished.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_err() { break; }
+        }
+    }
 }
 
-pub fn refresh(app: &AppHandle) {
-    app.state::<Client>().refresh_requested.store(true, Ordering::SeqCst);
+pub fn refresh(app: &AppHandle, id: &str) {
+    app.state::<Clients>().get(id).refresh_requested.store(true, Ordering::SeqCst);
 }
 
 fn update_result(client: &Client, response: &Value) -> Result<bool, String> {
     if response["status"] == "ready" {
-        let snapshot = sanitize(&response["snapshot"])?;
+        let mut snapshot = sanitize(&response["snapshot"])?;
+        client.multiple_organizations.store(response["multiple_organizations"] == true, Ordering::SeqCst);
         let mut current = client.snapshot.lock().unwrap();
+        // A page that just opened has not drawn its coupons yet; keep the known ones until it has.
+        if response["resets_pending"] == true {
+            if let Some(previous) = current.as_ref().filter(|old| old["organization"] == snapshot["organization"]) {
+                if !previous["reset_credits"].is_null() { snapshot["reset_credits"] = previous["reset_credits"].clone(); }
+            }
+        }
         let changed = current.as_ref() != Some(&snapshot);
         if changed {
             std::fs::write(client.directory.join("usage.json"), serde_json::to_vec(&snapshot).map_err(|_| "Invalid Claude usage")?)
@@ -185,11 +246,14 @@ fn update_result(client: &Client, response: &Value) -> Result<bool, String> {
 }
 
 pub fn start(app: &AppHandle) {
+    #[cfg(not(windows))]
+    let _ = app;
     #[cfg(windows)]
-    {
+    for (index, id) in crate::claude_usage::IDS.into_iter().enumerate() {
         let app = app.clone();
         std::thread::spawn(move || loop {
-            let client = app.state::<Client>();
+            let clients = app.state::<Clients>();
+            let client = clients.get(id);
             if client.enabled() {
                 let outcome = (|| -> Result<bool, String> {
                     let mut slot = client.browser.lock().unwrap();
@@ -199,12 +263,15 @@ pub fn start(app: &AppHandle) {
                         client.reopen_after.store(chrono::Utc::now().timestamp() + 300, Ordering::SeqCst);
                     }
                     if slot.is_none() && chrono::Utc::now().timestamp() >= client.reopen_after.load(Ordering::SeqCst) {
-                        *slot = Some(crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), false)?);
+                        let name = client.browser_name.lock().unwrap().clone();
+                        *slot = Some(crate::claude_browser::Browser::start(&client.directory, &name, false)?.0);
                     }
                     let Some(browser) = slot.as_mut() else { return Ok(false) };
                     let response = browser.collect(client.refresh_requested.swap(false, Ordering::SeqCst))?;
-                    let mut changed = update_result(&client, &response)?;
-                    if response["status"] == "ready" && browser.visible {
+                    let mut changed = update_result(client, &response)?;
+                    if response["status"] == "ready" && browser.visible
+                        // With several organizations the user checks the selected one, then closes the window.
+                        && response["multiple_organizations"] != true {
                         browser.close()?;
                         *slot = None;
                         client.window_open.store(false, Ordering::SeqCst);
@@ -225,7 +292,7 @@ pub fn start(app: &AppHandle) {
                 };
                 if changed { let _ = app.emit("changed", ()); }
             }
-            std::thread::sleep(Duration::from_secs(3));
+            std::thread::sleep(Duration::from_millis(3000 + 200 * index as u64));
         });
     }
 }
@@ -255,6 +322,50 @@ mod tests {
         *client.error.lock().unwrap() = None;
         *client.snapshot.lock().unwrap() = Some(json!({"checked_at":chrono::Utc::now().timestamp()-901}));
         assert!(client.snapshot().is_err());
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn accounts_keep_separate_profiles_and_the_first_keeps_its_original_folder() {
+        let clients = Clients::new(Path::new("root"));
+        assert!(clients.get("claude").directory.ends_with("claude-web"));
+        assert!(clients.get("claude_b").directory.ends_with("claude-web-b"));
+        clients.get("claude_b").enabled.store(true, Ordering::SeqCst);
+        assert!(!clients.get("claude").enabled());
+    }
+    #[test]
+    fn a_connection_remembers_its_browser_and_older_ones_stay_on_edge() {
+        assert_ne!(profile_folder("chrome"), profile_folder("edge"));
+        let directory = std::env::temp_dir().join(format!("earlybolt-browser-name-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(!Client::new(directory.clone()).enabled());
+        for (marker, browser) in [("1", "edge"), ("edge", "edge"), ("chrome", "chrome")] {
+            std::fs::write(directory.join("enabled"), marker).unwrap();
+            let client = Client::new(directory.clone());
+            assert!(client.enabled());
+            assert_eq!(client.status().browser, browser);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    #[test]
+    fn coupons_survive_a_reload_but_not_an_organization_change_or_a_finished_page() {
+        let directory = std::env::temp_dir().join(format!("earlybolt-coupons-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        let client = Client::new(directory.clone());
+        let now = chrono::Utc::now().timestamp();
+        let response = |org: &str, credits: Value, pending: bool| json!({"status":"ready","resets_pending":pending,
+            "snapshot":{"checked_at":now,"organization":org,"five_hour":{"utilization":5,"resets_at":now+300},
+                "model_limits":[{"display_name":"Fable","utilization":12,"resets_at":now+900}],"reset_credits":credits}});
+        let count = || client.snapshot().unwrap()["reset_credits"]["available_count"].as_u64();
+        update_result(&client, &response("Example", json!({"available_count":2,"credits":null}), false)).unwrap();
+        assert_eq!(count(), Some(2));
+        assert_eq!(client.snapshot().unwrap()["model_limits"][0]["display_name"], "Fable");
+        update_result(&client, &response("Example", Value::Null, true)).unwrap();
+        assert_eq!(count(), Some(2));
+        update_result(&client, &response("Other", Value::Null, true)).unwrap();
+        assert_eq!(count(), None);
+        update_result(&client, &response("Other", json!({"available_count":1}), false)).unwrap();
+        update_result(&client, &response("Other", Value::Null, false)).unwrap();
+        assert_eq!(count(), None);
         std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]

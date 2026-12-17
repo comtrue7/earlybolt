@@ -23,7 +23,9 @@
   <p class="note">Earlybolt never sees or stores your password. Sign-in is handled by each vendor's official CLI; Earlybolt only asks that CLI to reply "ok".</p>
 
   <h2>CLI pings and usage display</h2>
-  <p>Scheduled pings use the official CLI connected in Settings. The optional Claude web account connection only reads usage for the widget. It does not change how scheduled pings run. Use the same account for CLI and web usage.</p>
+  <p>Scheduled pings use the official CLI connected in Settings. The optional Claude web account connection only reads usage for the widget. It does not change how scheduled pings run. Use the same account for CLI and web usage within one row.</p>
+  <p>On Windows you can connect two Claude accounts, for example personal and work. The work account signs in to its own Claude Code profile and its own browser profile, so the two never mix. Scheduled pings for it are off until you turn on its switch.</p>
+  <p class="note">Reset coupons are only listed on Claude's web usage page, so connect the web account to see them. A model with its own weekly limit, such as Fable on premium seats, gets an extra line.</p>
   <p class="note">Claude CLI usage is queried when the widget opens, every five minutes, and after scheduled or manual pings. The read-only query sends no model message. The countdown updates every second from the returned reset time. If a query fails, cached values are marked for retry.</p>
 
   <h2>What is a 5-hour window?</h2>
@@ -86,7 +88,9 @@
   <p class="note">비밀번호는 Earlybolt가 보거나 저장하지 않습니다. 로그인은 각 회사의 공식 CLI가 처리하고, Earlybolt는 그 CLI에 "ok" 한 마디를 요청할 뿐입니다.</p>
 
   <h2>CLI 자동 호출과 잔여량 조회</h2>
-  <p>예약 호출은 설정에서 연결한 각 서비스의 공식 CLI로 실행합니다. Claude 웹 계정 연결은 위젯의 잔여량 조회용이며 자동 호출 방식을 바꾸지 않습니다. CLI와 웹에서 같은 계정을 사용하세요.</p>
+  <p>예약 호출은 설정에서 연결한 각 서비스의 공식 CLI로 실행합니다. Claude 웹 계정 연결은 위젯의 잔여량 조회용이며 자동 호출 방식을 바꾸지 않습니다. 한 행에서는 CLI와 웹에 같은 계정을 사용하세요.</p>
+  <p>Windows에서는 개인용과 회사용 Claude 계정을 함께 연결할 수 있습니다. 회사 계정은 별도의 Claude Code 프로필과 브라우저 프로필에 로그인하므로 개인 계정과 섞이지 않습니다. 회사 계정의 예약 호출은 스위치를 켜기 전까지 실행하지 않습니다.</p>
+  <p class="note">초기화 쿠폰(리셋권)은 Claude 웹 사용량 페이지에만 있으므로 웹 계정을 연결해야 표시됩니다. 프리미엄 시트의 Fable처럼 모델별 주간 한도가 있으면 한 줄을 더 표시합니다.</p>
   <p class="note">위젯을 열 때와 5분마다 Claude CLI에서 사용량을 직접 조회하며 예약 호출 또는 수동 호출 후에도 다시 조회합니다. 조회 자체는 모델 메시지를 보내지 않으므로 터미널에서 hi를 입력할 필요가 없습니다. 받은 초기화 시각을 기준으로 남은 시간은 매초 갱신됩니다. 조회 실패 시 이전 값임을 표시하고 다시 시도합니다.</p>
 
   <h2>5시간 창이란?</h2>

@@ -9,6 +9,7 @@ let T = I18N.en;
 // Service badges (simple monograms in each service's color)
 const BADGE = {
   claude: { label: "✳", bg: "#D97757" },
+  claude_b: { label: "✳", bg: "#7a5c99" },
   codex: { label: ">_", bg: "#1f1f1f" },
   codex_b: { label: ">_", bg: "#2563eb" },
   grok: { label: "G", bg: "#3b3b3f" },
@@ -29,6 +30,13 @@ function when(ts) {
   const d = new Date(ts * 1000);
   return new Date().toDateString() === d.toDateString() ? clock(ts) : `${d.getMonth() + 1}/${d.getDate()} ${clock(ts)}`;
 }
+
+/** Windows has two Claude accounts, so name them by use. macOS keeps the plain service name. */
+const CLAUDE_NAMES = { ko: { claude: "Claude 개인", claude_b: "Claude 회사" }, en: { claude: "Claude personal", claude_b: "Claude work" } };
+const isClaude = (id) => id === "claude" || id === "claude_b";
+const nameOf = (t) => (state.os === "windows" && (CLAUDE_NAMES[state.lang] || CLAUDE_NAMES.en)[t.id]) || t.name;
+const connectingWeb = new Set();
+const webErrors = {};
 
 const badge = (id) => `<span class="badge" style="background:${BADGE[id].bg}">${BADGE[id].label}</span>`;
 
@@ -77,7 +85,7 @@ function renderHome() {
     else if (t.result) stat = `<span class="${t.result.ok ? "ok" : "bad"}" title="${esc(t.result.message)}">${t.result.ok ? "✓" : "✕"} ${when(t.result.at)}</span>`;
     else stat = `<span class="faint">${T.noRecord}</span>`;
     return `<div class="trow ${ready(t) && t.on ? "" : "dim"}">
-      ${badge(t.id)}<span class="name grow">${t.name}</span><span class="stat">${stat}</span>
+      ${badge(t.id)}<span class="name grow">${esc(nameOf(t))}</span><span class="stat">${stat}</span>
       <label class="switch sm"><input type="checkbox" data-tool="${t.id}" ${t.on ? "checked" : ""} ${ready(t) ? "" : "disabled"}><span></span></label>
     </div>`;
   }).join("");
@@ -86,6 +94,22 @@ function renderHome() {
   $("chips").innerHTML = s.schedule.map((m) => `<span class="chip ${hhmm(m) === nextHm && s.enabled ? "next" : ""}">${hhmm(m)}</span>`).join("");
   $("lastCallLine").textContent = r ? T.lastCall(r.origin, when(r.scheduled_for || r.at)) : '';
   $("runNow").disabled = s.running || !s.tools.some((t) => ready(t) && t.on);
+}
+
+/** Optional web connection of one Claude account: usage, Fable limit and reset coupons */
+function claudeWebRow(s, id, q) {
+  const ko = s.lang === "ko", web = s.claude_web?.[id];
+  const who = q?.source !== "claude_web" ? [q?.account_email, q?.account_organization].filter(Boolean).join(" / ") : "";
+  const name = web?.browser === "chrome" ? "Chrome" : "Edge";
+  const text = web?.checked_at && !web.error ? (ko ? `연결됨 (${name})` : `connected (${name})`)
+    : web?.enabled ? (ko ? "수신 대기" : "waiting for usage") : (ko ? "선택 연결, 초기화 쿠폰 표시에 필요" : "optional, needed for reset coupons");
+  const choose = web?.window_open && web.multiple_organizations
+    ? (ko ? "연결 창에서 조직을 선택한 뒤 창을 닫으세요" : "Choose the organization in the window, then close it") : "";
+  const note = [webErrors[id] || web?.error, choose, web?.organization].filter(Boolean).map(esc).join("<br>");
+  const same = q?.same_account ? `<br>${ko ? "두 Claude 행에 같은 계정이 연결되어 있습니다" : "Both Claude rows use the same account"}` : "";
+  return `<div class="hint account-hint">${who ? `${esc(who)}<br>` : ""}<span class="row"><span class="grow">${ko ? "웹 잔여량" : "Web usage"}: ${text}</span>
+    <button class="mini" data-web-connect="${id}" ${connectingWeb.has(id) ? "disabled" : ""}>${ko ? "웹 계정 연결" : "Connect web"}</button>
+    ${web?.window_open ? `<button class="mini" data-web-close="${id}">${ko ? "창 닫기" : "Close window"}</button>` : ""}</span>${note}${same}</div>`;
 }
 
 function renderSettings() {
@@ -113,18 +137,18 @@ function renderSettings() {
         : `<span class="faint">${T.installed}</span><button class="mini ${t.logged_in === false ? "primary" : ""}" data-login="${t.id}">${T.signIn}</button>`;
     }
     const q = s.quotas?.[t.id];
-    if (t.id === 'claude') {
+    if (isClaude(t.id)) {
       if (!t.busy && t.logged_in === true) {
-        right = `<span class="ok">✓ ${s.lang === 'ko' ? 'CLI 연결됨' : 'CLI connected'}</span><button class="mini ghost" data-reuse-claude="1" title="${s.lang === 'ko' ? '다시 로그인하지 않고 기존 연결 복구' : 'Repair the existing connection without signing in again'}">↻</button>`;
+        right = `<span class="ok">✓ ${s.lang === 'ko' ? 'CLI 연결됨' : 'CLI connected'}</span><button class="mini ghost" data-reuse-claude="${t.id}" title="${s.lang === 'ko' ? '다시 로그인하지 않고 기존 연결 복구' : 'Repair the existing connection without signing in again'}">↻</button>`;
       }
-      extra += `<div class="hint account-hint">${s.lang === 'ko' ? '위 로그인 상태는 Claude Code 연결입니다. 웹 사용량 연결은 아래에서 별도로 확인합니다.' : 'This is the Claude Code sign-in. Web usage connection is shown below.'}</div>`;
+      if (s.os === 'windows') extra += claudeWebRow(s, t.id, q);
     }
     if (t.id === 'codex' || t.id === 'codex_b') {
       const label = q?.error?.startsWith('CODEX_DUPLICATE_ACCOUNT') ? (s.lang === 'ko' ? '다른 계정으로 연결하세요' : 'Connect a different account')
         : q?.error?.startsWith('CODEX_ACCOUNT_MISMATCH') ? (s.lang === 'ko' ? '연결한 계정을 확인하세요' : 'Reconnect the expected account') : '';
       extra += `<div class="hint account-hint" title="${esc(q?.error || '')}">${esc(q?.account_email || (s.lang === 'ko' ? '이 행에 사용할 계정을 한 번 연결하세요' : 'Connect an account for this slot once'))}${label ? `<br>${label}` : ''}</div>`;
     }
-    return `<div class="trow">${badge(t.id)}<span class="name grow">${t.name}</span><span class="stat row">${right}</span></div>${extra}`;
+    return `<div class="trow">${badge(t.id)}<span class="name grow">${esc(nameOf(t))}</span><span class="stat row">${right}</span></div>${extra}`;
   }).join("");
   if ($("code-agy")) {
     $("code-agy").value = typed;
@@ -132,15 +156,8 @@ function renderSettings() {
   }
 
   const mac = s.os === "macos";
-  $("claudeWebRow").style.display = mac ? "none" : "";
-  const webReady = !!s.claude_web?.checked_at && !s.claude_web?.error;
-  $("claudeWebState").textContent = s.lang === "ko"
-    ? `웹 잔여량 조회: ${webReady ? "연결됨" : s.claude_web?.enabled ? "수신 대기" : "선택 연결"}`
-    : `Web quota display: ${webReady ? "Connected" : s.claude_web?.enabled ? "Waiting for usage" : "Optional connection"}`;
-  $("connectClaudeWeb").textContent = s.lang === "ko" ? "웹 계정 연결" : "Connect web account";
-  $("closeClaudeWeb").hidden = !s.claude_web?.window_open;
-  $("closeClaudeWeb").textContent = s.lang === "ko" ? "창 닫기" : "Close window";
-  $("claudeWebError").textContent = s.claude_web?.error || "";
+  $("webBrowserRow").style.display = mac ? "none" : "";
+  for (const b of $("webBrowser").children) b.classList.toggle("on", b.dataset.browser === s.web_browser);
   $("modeMini").textContent = mac ? T.miniMac : T.miniWin;
   $("modeLaptop").textContent = mac ? T.laptopMac : T.laptopWin;
   for (const b of $("mode").children) b.classList.toggle("on", b.dataset.mode === s.mode);
@@ -222,7 +239,9 @@ $("connTools").onclick = (e) => {
   const d = e.target.dataset;
   if (d.install) invoke("install_tool", { id: d.install }).then(refresh);
   if (d.login) invoke("login_tool", { id: d.login }).then(refresh).catch((err) => alert(err));
-  if (d.reuseClaude) invoke("reuse_claude_connection").then(refresh).catch((err) => alert(err));
+  if (d.reuseClaude) invoke("reuse_claude_connection", { id: d.reuseClaude }).then(refresh).catch((err) => alert(err));
+  if (d.webConnect) connectWeb(d.webConnect);
+  if (d.webClose) invoke("close_claude_web", { id: d.webClose }).then(refresh).catch((err) => { webErrors[d.webClose] = String(err); render(); });
   if (d.code) submitCode();
   if (d.reopen) invoke("reopen_sign_in");
 };
@@ -232,19 +251,22 @@ function submitCode() {
   const code = $("code-agy") ? $("code-agy").value : "";
   if (code.trim()) invoke("submit_code", { code }).then(refresh).catch((err) => alert(err));
 }
+$("webBrowser").onclick = (e) => { const b = e.target.dataset.browser; if (b) patch({ web_browser: b }); };
 $("mode").onclick = (e) => { const m = e.target.dataset.mode; if (m) patch({ mode: m }); };
 $("wakeOn").onclick = async () => { await invoke("set_wake", { on: true }); refresh(); };
 $("wakeOff").onclick = async () => { await invoke("set_wake", { on: false }); refresh(); };
 $("workStart").onchange = (e) => e.target.value && patch({ work_start: toMin(e.target.value) });
 $("firstPing").onchange = (e) => e.target.value && patch({ first_ping: toMin(e.target.value) });
 $("applyRec").onclick = () => patch({ first_ping: state.recommended_first });
-$("connectClaudeWeb").onclick = async () => {
-  $("connectClaudeWeb").disabled = true;
-  try { await invoke("connect_claude_web"); await refresh(); }
-  catch (error) { $("claudeWebError").textContent = String(error); }
-  finally { $("connectClaudeWeb").disabled = false; }
-};
-$("closeClaudeWeb").onclick = () => invoke("close_claude_web").then(refresh).catch(error => { $("claudeWebError").textContent = String(error); });
+async function connectWeb(id) {
+  if (connectingWeb.has(id)) return;
+  connectingWeb.add(id);
+  delete webErrors[id];
+  render();
+  try { await invoke("connect_claude_web", { id }); }
+  catch (error) { webErrors[id] = String(error); }
+  finally { connectingWeb.delete(id); await refresh(); }
+}
 $("minus").onclick = () => patch({ pings_per_day: state.pings_per_day - 1 });
 $("plus").onclick = () => patch({ pings_per_day: state.pings_per_day + 1 });
 $("autostart").onchange = async (e) => { await invoke("set_autostart", { on: e.target.checked }); refresh(); };

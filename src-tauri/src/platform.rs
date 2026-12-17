@@ -206,6 +206,14 @@ pub fn run_tool(argv: &[String], path: &str, cwd: &Path, timeout: Duration) -> (
 pub fn run_tool_for_id(
     argv: &[String], path: &str, cwd: &Path, timeout: Duration, id: &str,
 ) -> (bool, String) {
+    if id == "claude_b" {
+        let Some(exe) = find_exe("claude", path) else { return (false, "claude not found".into()) };
+        let _ = std::fs::create_dir_all(cwd);
+        let mut c = command(exe);
+        c.args(&argv[1..]).env("PATH", path).current_dir(cwd);
+        crate::claude_usage::configure(id, &mut c);
+        return run_with_timeout(c, timeout).unwrap_or((false, "failed to start".into()));
+    }
     if !cfg!(windows) || !matches!(id, "codex" | "codex_b") {
         return run_tool(argv, path, cwd, timeout);
     }
@@ -398,7 +406,7 @@ pub fn run_installer(sh: &str, ps1: &str, path: &str) -> (bool, String) {
 }
 
 /// Run a sign-in command in a visible terminal (the CLI prints its browser sign-in prompts there)
-pub fn open_login_terminal(login: &str, path: &str, ko: bool) -> Result<(), String> {
+pub fn open_login_terminal(id: &str, login: &str, path: &str, ko: bool) -> Result<(), String> {
     let msg = if ko {
         "Earlybolt: 브라우저에서 로그인을 마치면 이 창은 닫아도 됩니다."
     } else {
@@ -406,6 +414,7 @@ pub fn open_login_terminal(login: &str, path: &str, ko: bool) -> Result<(), Stri
     };
     #[cfg(not(windows))]
     {
+        let _ = id;
         let script = format!("export PATH='{}'; clear; echo '{msg}'; echo; {login}", path.replace('\'', ""));
         let r = command("/usr/bin/osascript")
             .args(["-e", &format!("tell application \"Terminal\" to do script \"{}\"", script.replace('"', "\\\"")),
@@ -421,8 +430,16 @@ pub fn open_login_terminal(login: &str, path: &str, ko: bool) -> Result<(), Stri
         } else {
             "Write-Host 'Ctrl+click the link below, sign in, then paste the code shown in the browser here within 60 seconds.' -ForegroundColor Yellow; "
         };
-        let ps = format!("$env:Path = '{}'; Write-Host '{msg}'; {extra}Write-Host ''; {login}", path.replace('\'', "''"));
-        Command::new("powershell")
+        // The browser may still be signed in to the personal account, so say which one is needed.
+        let account = match (id, ko) {
+            ("claude_b", true) => "Write-Host '회사용 Claude 계정으로 로그인하세요. 브라우저에 개인 계정이 보이면 계정을 바꾼 뒤 승인하세요.' -ForegroundColor Cyan; ",
+            ("claude_b", false) => "Write-Host 'Sign in with your company Claude account. If the browser shows your personal account, switch accounts first.' -ForegroundColor Cyan; ",
+            _ => "",
+        };
+        let ps = format!("$env:Path = '{}'; Write-Host '{msg}'; {account}{extra}Write-Host ''; {login}", path.replace('\'', "''"));
+        let mut terminal = Command::new("powershell");
+        crate::claude_usage::configure(id, &mut terminal);
+        terminal
             .args(["-NoExit", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
             .creation_flags(CREATE_NEW_CONSOLE)
             .spawn()

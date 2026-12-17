@@ -98,22 +98,33 @@ fn rpc(port: u16, url: &str, method: &str, params: Value) -> Result<Value, Strin
     Err("Claude browser request timed out".into())
 }
 
-pub fn find_browser() -> Option<PathBuf> {
-    for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        let Some(root) = std::env::var_os(key) else { continue };
-        for relative in ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"] {
-            let candidate = PathBuf::from(&root).join(relative);
-            if candidate.is_file() { return Some(candidate); }
-        }
-    }
-    None
+const CHROME: &str = "Google/Chrome/Application/chrome.exe";
+const EDGE: &str = "Microsoft/Edge/Application/msedge.exe";
+
+/// The preferred browser if it is installed, otherwise the other one. Returns its path and name.
+pub fn find_browser(preferred: &str) -> Option<(PathBuf, &'static str)> {
+    let order = if preferred == "edge" { [(EDGE, "edge"), (CHROME, "chrome")] } else { [(CHROME, "chrome"), (EDGE, "edge")] };
+    order.into_iter().find_map(|(relative, name)| ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].into_iter()
+        .filter_map(std::env::var_os).map(|root| PathBuf::from(root).join(relative))
+        .find(|path| path.is_file()).map(|path| (path, name)))
 }
 
-pub struct Browser { child: Child, port: u16, socket: String, pub visible: bool }
+/// The usage page keeps its reset coupons from the time it was loaded, so reload it now and then.
+const RELOAD_AFTER: Duration = Duration::from_secs(1800);
+
+/// Claude may keep the usage address, or show Settings as a window over a new chat.
+fn is_usage_address(url: &tauri::Url) -> bool {
+    url.path().trim_end_matches('/') == "/settings/usage"
+        || url.fragment().is_some_and(|f| f.trim_matches('/').starts_with("settings/usage"))
+}
+
+pub struct Browser { child: Child, port: u16, socket: String, pub visible: bool, opened_usage: Option<Instant>, loaded: Instant }
 impl Browser {
-    pub fn start(profile: &Path, visible: bool) -> Result<Self, String> {
-        let exe = find_browser().ok_or("Install Microsoft Edge or Google Chrome for Claude web connection")?;
-        Self::launch(&exe, profile, visible, USAGE_URL)
+    /// Start the account's browser. Chrome and Edge cannot share a profile, so each has its own folder.
+    pub fn start(directory: &Path, preferred: &str, visible: bool) -> Result<(Self, &'static str), String> {
+        let (exe, name) = find_browser(preferred).ok_or("Install Google Chrome or Microsoft Edge for Claude web connection")?;
+        let browser = Self::launch(&exe, &directory.join(crate::claude_web::profile_folder(name)), visible, USAGE_URL)?;
+        Ok((browser, name))
     }
 
     fn launch(exe: &Path, profile: &Path, visible: bool, url: &str) -> Result<Self, String> {
@@ -135,7 +146,7 @@ impl Browser {
             let _ = child.try_wait();
             if let Ok(version) = Request::json(port, "/json/version") {
                 if let Some(socket) = version["webSocketDebuggerUrl"].as_str().filter(|s| endpoint_path(s, port).is_ok()) {
-                    return Ok(Self {child, port, socket:socket.into(), visible});
+                    return Ok(Self {child, port, socket:socket.into(), visible, opened_usage: None, loaded: Instant::now()});
                 }
             }
             std::thread::sleep(Duration::from_millis(100));
@@ -153,7 +164,7 @@ impl Browser {
         Request::json(self.port, "/json/version").is_ok_and(|version| version["webSocketDebuggerUrl"] == self.socket)
     }
 
-    pub fn collect(&self, force: bool) -> Result<Value, String> {
+    pub fn collect(&mut self, force: bool) -> Result<Value, String> {
         if !self.identity_matches() { return Err("Claude browser connection changed; reconnect the web account".into()); }
         let targets = Request::json(self.port, "/json/list")?;
         let pages = targets.as_array().ok_or("No Claude browser pages")?;
@@ -161,12 +172,27 @@ impl Browser {
             let Some(url) = page["url"].as_str().and_then(|s| tauri::Url::parse(s).ok()) else { continue };
             if url.scheme() != "https" || url.host_str() != Some("claude.ai") { continue; }
             let Some(socket) = page["webSocketDebuggerUrl"].as_str() else { continue };
-            if matches!(url.path(), "/" | "/new" | "/welcome") {
+            let mut overlay = false;
+            if !is_usage_address(&url) {
+                if !matches!(url.path(), "/" | "/new" | "/welcome") { continue; }
+                // Open the usage page once. If Claude then shows it over a new chat, read it there
+                // instead of navigating in a loop.
+                match self.opened_usage.map(|at| at.elapsed()) {
+                    Some(elapsed) if elapsed < Duration::from_secs(5) => return Ok(json!({"status":"waiting"})),
+                    Some(elapsed) if elapsed < RELOAD_AFTER => overlay = true,
+                    _ => {
+                        rpc(self.port, socket, "Page.navigate", json!({"url":USAGE_URL}))?;
+                        self.opened_usage = Some(Instant::now());
+                        self.loaded = Instant::now();
+                        return Ok(json!({"status":"waiting"}));
+                    }
+                }
+            } else if !self.visible && self.loaded.elapsed() >= RELOAD_AFTER {
                 rpc(self.port, socket, "Page.navigate", json!({"url":USAGE_URL}))?;
+                self.loaded = Instant::now();
                 return Ok(json!({"status":"waiting"}));
             }
-            if url.path().trim_end_matches('/') != "/settings/usage" { continue; }
-            let script = collector_expression(force);
+            let script = collector_expression(force, overlay);
             let response = rpc(self.port, socket, "Runtime.evaluate", json!({"expression":script,"returnByValue":true,"timeout":5000}))?;
             let Some(raw) = response["result"]["value"].as_str() else { return Ok(json!({"status":"waiting"})); };
             return serde_json::from_str(raw).map_err(|_| "Invalid Claude usage response".into());
@@ -187,9 +213,10 @@ impl Browser {
 }
 impl Drop for Browser { fn drop(&mut self) { if self.running() { let _ = self.close(); } } }
 
-fn collector_expression(force: bool) -> String {
+fn collector_expression(force: bool, overlay: bool) -> String {
+    let overlay = if overlay { "window.__earlyboltUsageOverlay=true;" } else { "" };
     let prefix = if force { "if(window.__earlyboltUsageState&&!window.__earlyboltUsageState.busy&&window.__earlyboltUsageState.result.status!=='rate_limited')window.__earlyboltUsageState.next=0;" } else { "" };
-    format!("{prefix}{}", include_str!("claude_web_usage.js"))
+    format!("{overlay}{prefix}{}", include_str!("claude_web_usage.js"))
 }
 
 #[cfg(test)]
@@ -205,7 +232,7 @@ mod tests {
     }
     #[test]
     fn normal_browser_transport_can_evaluate_and_close_a_fresh_hidden_profile() {
-        let exe = find_browser().expect("A browser is required for the Windows integration test");
+        let (exe, _) = find_browser("chrome").expect("A browser is required for the Windows integration test");
         let profile = std::env::temp_dir().join(format!("earlybolt-browser-test-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         let mut browser = Browser::launch(&exe, &profile, false, "about:blank").unwrap();
         let pages = Request::json(browser.port, "/json/list").unwrap();

@@ -88,6 +88,10 @@ struct Settings {
     quota_widget: bool,
     widget_pinned: bool,
     widget_compact: bool,
+    /// Smallest view: numbers only. widget_compact keeps the view to return to.
+    widget_mini: bool,
+    /// Browser for the Claude web sign-in window: "chrome" or "edge"
+    web_browser: String,
     show_time_in_tray: bool,
     wake_enabled: bool,
     /// Latest slot already handled, so a slot never fires twice
@@ -110,6 +114,8 @@ impl Default for Settings {
             quota_widget: false,
             widget_pinned: false,
             widget_compact: false,
+            widget_mini: false,
+            web_browser: "chrome".into(),
             show_time_in_tray: false,
             wake_enabled: false,
             last_slot: Local::now().timestamp(),
@@ -142,6 +148,14 @@ struct QuotaWindow {
     resets_at: Option<i64>,
 }
 
+/// A weekly limit for one model (Fable on premium seats)
+#[derive(Serialize, Clone)]
+struct ModelLimit {
+    name: String,
+    remaining_percent: u32,
+    resets_at: Option<i64>,
+}
+
 #[derive(Serialize, Clone, Default)]
 struct QuotaStatus {
     five_hour: Option<QuotaWindow>,
@@ -151,6 +165,10 @@ struct QuotaStatus {
     refresh_error: Option<String>,
     account_email: Option<String>,
     account_plan: Option<String>,
+    account_organization: Option<String>,
+    /// Both Claude rows show the same account, so the figures are not independent
+    same_account: bool,
+    model_limits: Vec<ModelLimit>,
     reset_credits: Option<reset_credits::Summary>,
     source: Option<String>,
 }
@@ -210,8 +228,19 @@ fn parse_claude_quota(response: &serde_json::Value) -> Result<QuotaStatus, Strin
         if resets_at.is_some_and(|reset| reset <= now) { return None; }
         Some(QuotaWindow { remaining_percent: (100.0 - used).clamp(0.0, 100.0).round() as u32, resets_at })
     };
+    let model_limits = claude_usage::model_limits(&response["model_limits"]).iter().filter_map(|row| {
+        let resets_at = row["resets_at"].as_i64();
+        if resets_at.is_none() && now - checked_at > 3600 { return None; }
+        if resets_at.is_some_and(|reset| reset <= now) { return None; }
+        Some(ModelLimit {
+            name: row["display_name"].as_str()?.into(),
+            remaining_percent: (100.0 - row["utilization"].as_f64()?).clamp(0.0, 100.0).round() as u32,
+            resets_at,
+        })
+    }).collect();
     let status = QuotaStatus {
-        five_hour: window("five_hour"), weekly: window("seven_day"),
+        five_hour: window("five_hour"), weekly: window("seven_day"), model_limits,
+        account_organization: response["organization"].as_str().map(String::from),
         checked_at: Some(checked_at), reset_credits: reset_credits::Summary::claude(&response["reset_credits"]),
         source: response["source"].as_str().map(String::from),
         refresh_error: response["refresh_error"].as_str().map(String::from), ..Default::default()
@@ -281,6 +310,8 @@ mod quota_tests {
         assert!(!settings.quota_widget);
         assert!(!settings.widget_pinned);
         assert!(!settings.widget_compact);
+        assert!(!settings.widget_mini);
+        assert_eq!(settings.web_browser, "chrome");
         assert_eq!(settings.lang, "ko");
     }
 
@@ -291,6 +322,28 @@ mod quota_tests {
         let restored: Settings = serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert!(restored.widget_compact);
         assert_eq!(restored.first_ping, settings.first_ping);
+    }
+
+    #[test]
+    fn model_limits_expire_with_their_own_reset_and_show_remaining_percent() {
+        let now = Local::now().timestamp();
+        let status = parse_claude_quota(&json!({"checked_at":now, "organization":"Example",
+            "five_hour":{"utilization":10,"resets_at":now+300},
+            "model_limits":[{"display_name":"Fable","utilization":62.4,"resets_at":now+900},
+                {"display_name":"Old","utilization":5,"resets_at":now-1}]})).unwrap();
+        assert_eq!(status.model_limits.len(), 1);
+        assert_eq!(status.model_limits[0].name, "Fable");
+        assert_eq!(status.model_limits[0].remaining_percent, 38);
+        assert_eq!(status.account_organization.as_deref(), Some("Example"));
+    }
+
+    #[test]
+    fn one_email_with_a_personal_plan_and_a_company_seat_is_two_accounts() {
+        let account = |organization: Option<&str>| QuotaStatus { source: Some("claude_cli".into()),
+            account_email: Some("me@example.com".into()), account_organization: organization.map(String::from), ..Default::default() };
+        assert!(same_claude_account(&account(Some("Example")), &account(Some("Example"))));
+        assert!(!same_claude_account(&account(Some("Personal")), &account(Some("Example"))));
+        assert!(!same_claude_account(&account(None), &account(None)));
     }
 
     #[test]
@@ -316,47 +369,78 @@ mod quota_tests {
     }
 }
 
-fn read_claude_limits(app: &AppHandle) -> Result<serde_json::Value, String> {
-    let web = app.state::<claude_web::Client>();
+fn read_claude_limits(app: &AppHandle, id: &str) -> Result<serde_json::Value, String> {
+    let (webs, clis) = (app.state::<claude_web::Clients>(), app.state::<claude_usage::Clients>());
+    let (web, cli) = (webs.get(id), clis.get(id));
     if web.enabled() {
         match web.snapshot().and_then(|data| parse_claude_quota(&data).map(|_| data)) {
             Ok(data) => return Ok(data),
             Err(error) => {
-                return app.state::<claude_usage::Client>().snapshot().and_then(|data| {
+                return cli.snapshot().and_then(|data| {
                     parse_claude_quota(&data).map_err(|_| error.clone())?;
                     Ok(data)
                 }).map_err(|_| error);
             }
         }
     }
-    app.state::<claude_usage::Client>().snapshot()
+    cli.snapshot()
+}
+
+/// Usage of one Claude account together with the account it belongs to.
+fn claude_quota(app: &AppHandle, core: &Core, id: &str) -> QuotaStatus {
+    let mut quota = read_claude_limits(app, id).and_then(|data| parse_claude_quota(&data))
+        .unwrap_or_else(|error| QuotaStatus { error: Some(error), ..Default::default() });
+    // The web connection can be signed in differently, so never label its figures with the CLI login.
+    if quota.source.as_deref() != Some("claude_web") {
+        if let Some(account) = core.claude_accounts.lock().unwrap().get(id).cloned() {
+            quota.account_email = account.email;
+            quota.account_plan = account.plan;
+            quota.account_organization = account.organization;
+        }
+    }
+    quota
+}
+
+/// The same person can hold a personal plan and a company seat under one email,
+/// so only an identical email and organization count as the same account.
+fn same_claude_account(a: &QuotaStatus, b: &QuotaStatus) -> bool {
+    a.source == b.source && a.account_email == b.account_email && a.account_organization == b.account_organization
+        && a.account_organization.is_some()
 }
 
 fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
     if !cfg!(windows) { return; }
     let now = Local::now().timestamp();
-    let reset_due = !app.state::<claude_web::Client>().enabled() && app.state::<claude_usage::Client>().reset_due(now);
+    let reset_due = claude_usage::IDS.iter().any(|id| !app.state::<claude_web::Clients>().get(id).enabled()
+        && app.state::<claude_usage::Clients>().get(id).reset_due(now));
     if !force && !reset_due && now - core.quota_last_refresh.load(Ordering::SeqCst) < 300 { return; }
     if core.quota_refreshing.swap(true, Ordering::SeqCst) { return; }
     core.quota_refresh_after_ping.store(false, Ordering::SeqCst);
-    if force { claude_web::refresh(&app); }
+    if force { for id in claude_usage::IDS { claude_web::refresh(&app, id); } }
     core.quota_last_refresh.store(now, Ordering::SeqCst);
     thread::spawn(move || {
         let path = platform::user_path();
-        for id in ["claude", "codex", "codex_b"] {
+        for id in ["claude", "claude_b", "codex", "codex_b"] {
             let generation = {
                 let statuses = core.status.lock().unwrap();
                 let status = statuses.get(id);
                 if status.is_some_and(|s| s.busy.as_deref() == Some("signing_in")) { continue; }
                 status.map_or(0, |s| s.account_generation)
             };
-            let result = if id == "claude" {
-                let web = app.state::<claude_web::Client>();
-                if !web.enabled() || web.snapshot().and_then(|value| parse_claude_quota(&value)).is_err() {
-                    app.state::<claude_usage::Client>().refresh(&path, &core.log_dir);
+            if claude_usage::is_claude(id) {
+                let webs = app.state::<claude_web::Clients>();
+                let web = webs.get(id);
+                // Do not start the CLI for a company account that was never connected.
+                let signed_out = id == "claude_b" && core.status.lock().unwrap().get(id).and_then(|s| s.logged_in) != Some(true);
+                if !signed_out && (!web.enabled() || web.snapshot().and_then(|value| parse_claude_quota(&value)).is_err()) {
+                    app.state::<claude_usage::Clients>().get(id).refresh(&path, &core.log_dir);
                 }
-                read_claude_limits(&app).and_then(|data| parse_claude_quota(&data))
-            } else {
+                let quota = claude_quota(&app, &core, id);
+                core.quotas.lock().unwrap().insert(id.into(), quota);
+                let _ = app.emit("changed", ());
+                continue;
+            }
+            let result = {
                 platform::read_codex_limits(id, &path, &core.log_dir, Duration::from_secs(18)).and_then(|data| parse_quota(&data))
             };
             let mut quota = match result {
@@ -365,19 +449,17 @@ fn refresh_quotas(app: AppHandle, core: Arc<Core>, force: bool) {
                     checked_at: Some(Local::now().timestamp()), error: Some(e), ..Default::default()
                 },
             };
-            if id != "claude" {
-                if let Some(account) = codex_account::Profile::at(&platform::home(), id).ok().and_then(|p| p.saved()) {
-                    quota.account_email = Some(account.email);
-                    quota.account_plan = account.plan_type;
-                }
+            if let Some(account) = codex_account::Profile::at(&platform::home(), id).ok().and_then(|p| p.saved()) {
+                quota.account_email = Some(account.email);
+                quota.account_plan = account.plan_type;
             }
             // A login may have begun while the request was running. Do not restore old data.
             let mut status = core.status.lock().unwrap();
             let entry = status.entry(id.into()).or_default();
             if entry.busy.as_deref() == Some("signing_in") || entry.account_generation != generation { continue; }
-            if id != "claude" && quota.error.as_deref().is_some_and(|e| e.starts_with("CODEX_")) {
+            if quota.error.as_deref().is_some_and(|e| e.starts_with("CODEX_")) {
                 entry.logged_in = Some(false);
-            } else if id != "claude" && quota.error.is_none() {
+            } else if quota.error.is_none() {
                 entry.logged_in = Some(true);
             }
             core.quotas.lock().unwrap().insert(id.into(), quota);
@@ -427,6 +509,7 @@ struct Core {
     settings: Mutex<Settings>,
     status: Mutex<HashMap<String, ToolStatus>>,
     quotas: Mutex<HashMap<String, QuotaStatus>>,
+    claude_accounts: Mutex<HashMap<String, claude_usage::Account>>,
     quota_refreshing: AtomicBool,
     quota_refresh_after_ping: AtomicBool,
     quota_last_refresh: AtomicI64,
@@ -590,19 +673,26 @@ mod schedule_tests {
 fn check_tools(core: &Core, path: &str) {
     let home = platform::home();
     for t in tools::all() {
-        let binary = if t.id == "codex_b" { "codex" } else { t.id };
-        let installed = platform::find_exe(binary, path).is_some();
+        let installed = platform::find_exe(tools::binary(t.id), path).is_some();
         let mut logged_in = if !installed {
             Some(false)
         } else {
             match t.id {
-                "claude" => {
-                    let (_, out) = platform::run_tool(&["claude".into(), "auth".into(), "status".into(), "--json".into()],
-                                                      path, &core.log_dir, Duration::from_secs(20));
-                    let signed = serde_json::from_str::<serde_json::Value>(&out).ok()
-                        .and_then(|value| value["loggedIn"].as_bool()).unwrap_or(false);
+                "claude" | "claude_b" => {
+                    let (_, out) = platform::run_tool_for_id(&["claude".into(), "auth".into(), "status".into(), "--json".into()],
+                                                      path, &core.log_dir, Duration::from_secs(20), t.id);
+                    let account = serde_json::from_str::<serde_json::Value>(&out).ok()
+                        .and_then(|value| claude_usage::Account::parse(&value));
+                    let signed = account.is_some();
+                    {
+                        let mut accounts = core.claude_accounts.lock().unwrap();
+                        match account {
+                            Some(account) => { accounts.insert(t.id.into(), account); }
+                            None => { accounts.remove(t.id); }
+                        }
+                    }
                     // Reuse an existing CLI sign-in without opening another login flow.
-                    if signed && !claude_usage::connection_status().configured() {
+                    if t.id == "claude" && signed && !claude_usage::connection_status(t.id).configured() {
                         let _ = claude_usage::install(&claude_usage::config_dir());
                     }
                     Some(signed)
@@ -647,7 +737,7 @@ fn run_all(app: &AppHandle, core: &Arc<Core>, origin: RunOrigin, scheduled_for: 
 
     let on = core.settings.lock().unwrap().tools_on.clone();
     let targets: Vec<_> = tools::all().into_iter()
-        .filter(|t| on.get(t.id).copied().unwrap_or(t.id != "codex_b") && platform::find_exe(if t.id == "codex_b" { "codex" } else { t.id }, &path).is_some()
+        .filter(|t| on.get(t.id).copied().unwrap_or(tools::on_by_default(t.id)) && platform::find_exe(tools::binary(t.id), &path).is_some()
             && !core.status.lock().unwrap().get(t.id).is_some_and(|s| s.busy.is_some()))
         .collect();
     let total = targets.len();
@@ -818,14 +908,19 @@ fn open_guide(app: &AppHandle) {
         return;
     }
     let title = app.state::<Arc<Core>>().t("Earlybolt Guide", "Earlybolt 설명");
-    if let Ok(w) = WebviewWindowBuilder::new(app, "guide", WebviewUrl::App("guide.html".into()))
-        .title(title)
-        .inner_size(640.0, 760.0)
-        .center()
-        .build()
-    {
-        let _ = w.set_focus();
-    }
+    let app = app.clone();
+    // Never build a window on the caller's thread: from a command or a menu event WebView2 deadlocks
+    // the UI thread on Windows, and then no Earlybolt window can be closed or moved any more.
+    thread::spawn(move || {
+        if let Ok(w) = WebviewWindowBuilder::new(&app, "guide", WebviewUrl::App("guide.html".into()))
+            .title(title)
+            .inner_size(640.0, 760.0)
+            .center()
+            .build()
+        {
+            let _ = w.set_focus();
+        }
+    });
 }
 
 // MARK: State for the UI
@@ -869,19 +964,26 @@ struct StateDto {
     quota_widget: bool,
     widget_pinned: bool,
     widget_compact: bool,
+    widget_mini: bool,
+    web_browser: String,
     widget_hotkey: bool,
     quota_refreshing: bool,
-    claude_connection: claude_usage::ConnectionStatus,
-    claude_web: claude_web::Status,
+    claude_connection: HashMap<&'static str, claude_usage::ConnectionStatus>,
+    claude_web: HashMap<&'static str, claude_web::Status>,
     version: String,
 }
 
 #[tauri::command]
 fn get_state(app: AppHandle, core: State<Arc<Core>>) -> StateDto {
     if cfg!(windows) {
-        let quota = read_claude_limits(&app).and_then(|data| parse_claude_quota(&data))
-            .unwrap_or_else(|error| QuotaStatus { error: Some(error), ..Default::default() });
-        core.quotas.lock().unwrap().insert("claude".into(), quota);
+        let [mut personal, mut company] = claude_usage::IDS.map(|id| claude_quota(&app, &core, id));
+        if same_claude_account(&personal, &company) {
+            personal.same_account = true;
+            company.same_account = true;
+        }
+        let mut quotas = core.quotas.lock().unwrap();
+        quotas.insert("claude".into(), personal);
+        quotas.insert("claude_b".into(), company);
     }
     let s = core.settings.lock().unwrap().clone();
     let st = core.status.lock().unwrap().clone();
@@ -912,16 +1014,18 @@ fn get_state(app: AppHandle, core: State<Arc<Core>>) -> StateDto {
         quota_widget: s.quota_widget,
         widget_pinned: s.widget_pinned,
         widget_compact: s.widget_compact,
+        widget_mini: s.widget_mini,
+        web_browser: s.web_browser.clone(),
         widget_hotkey: core.widget_hotkey.load(Ordering::SeqCst),
         quota_refreshing: core.quota_refreshing.load(Ordering::SeqCst),
-        claude_connection: claude_usage::connection_status(),
-        claude_web: app.state::<claude_web::Client>().status(),
+        claude_connection: claude_usage::IDS.into_iter().map(|id| (id, claude_usage::connection_status(id))).collect(),
+        claude_web: claude_usage::IDS.into_iter().map(|id| (id, app.state::<claude_web::Clients>().get(id).status())).collect(),
         tools: tools::all().into_iter().map(|t| {
             let ts = st.get(t.id).cloned().unwrap_or_default();
             ToolDto {
                 id: t.id,
                 name: t.name,
-                on: s.tools_on.get(t.id).copied().unwrap_or(t.id != "codex_b"),
+                on: s.tools_on.get(t.id).copied().unwrap_or(tools::on_by_default(t.id)),
                 installed: ts.installed,
                 logged_in: ts.logged_in,
                 busy: ts.busy,
@@ -1074,7 +1178,8 @@ fn login_tool(app: AppHandle, core: State<Arc<Core>>, id: String) -> Result<(), 
     if t.id == "agy" && cfg!(not(windows)) {
         return agy_sign_in(app, core);
     }
-    platform::open_login_terminal(t.login, &platform::user_path(), core.ko())?;
+    platform::open_login_terminal(t.id, t.login, &platform::user_path(), core.ko())?;
+    if claude_usage::is_claude(t.id) { app.state::<claude_usage::Clients>().get(t.id).clear(); }
     set_busy(&core, t.id, Some("signing_in"));
     let _ = app.emit("changed", ());
     // Watch for the sign-in to complete for up to 5 minutes
@@ -1092,6 +1197,7 @@ fn login_tool(app: AppHandle, core: State<Arc<Core>>, id: String) -> Result<(), 
             let _ = claude_usage::install(&claude_usage::config_dir());
         }
         let _ = app.emit("changed", ());
+        if claude_usage::is_claude(t.id) { refresh_quotas(app, core, true); }
     });
     Ok(())
 }
@@ -1241,7 +1347,10 @@ fn show_guide(app: AppHandle) {
 #[tauri::command]
 fn fit_panel(app: AppHandle, height: f64) {
     if let Some(w) = app.get_webview_window("panel") {
-        let _ = w.set_size(LogicalSize::new(PANEL_WIDTH, height.clamp(200.0, 900.0)));
+        // Taller content than the screen scrolls inside the panel
+        let limit = w.current_monitor().ok().flatten().map(|monitor|
+            monitor.work_area().size.height as f64 / monitor.scale_factor() - 24.0).unwrap_or(900.0).max(300.0);
+        let _ = w.set_size(LogicalSize::new(PANEL_WIDTH, height.clamp(200.0, limit)));
         // On Windows the panel sits above the taskbar, so re-anchor it after the height changes
         if cfg!(windows) && w.is_visible().unwrap_or(false) {
             place_panel(&w);
@@ -1283,10 +1392,12 @@ fn connect_claude_usage() -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn reuse_claude_connection(app: AppHandle) -> Result<(), String> {
+async fn reuse_claude_connection(app: AppHandle, id: String) -> Result<(), String> {
+    if !claude_usage::is_claude(&id) { return Err("Unknown Claude account".into()); }
     claude_web::off_ui(move || {
-        claude_usage::install(&claude_usage::config_dir())?;
-        claude_web::use_cli(&app)?;
+        // The status-line bridge belongs to the personal profile; the company one is queried directly.
+        if id == "claude" { claude_usage::install(&claude_usage::config_dir())?; }
+        claude_web::use_cli(&app, &id)?;
         let core = app.state::<Arc<Core>>().inner().clone();
         refresh_quotas(app.clone(), core, true);
         let _ = app.emit("changed", ());
@@ -1295,22 +1406,32 @@ async fn reuse_claude_connection(app: AppHandle) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn connect_claude_web(app: AppHandle) -> Result<(), String> {
-    claude_web::off_ui(move || claude_web::connect(&app)).await
+async fn connect_claude_web(app: AppHandle, id: String) -> Result<(), String> {
+    if !claude_usage::is_claude(&id) { return Err("Unknown Claude account".into()); }
+    let browser = app.state::<Arc<Core>>().settings.lock().unwrap().web_browser.clone();
+    claude_web::off_ui(move || claude_web::connect(&app, &id, &browser)).await
 }
 
 #[tauri::command]
-async fn close_claude_web(app: AppHandle) -> Result<(), String> {
-    claude_web::off_ui(move || claude_web::close(&app)).await
+async fn close_claude_web(app: AppHandle, id: String) -> Result<(), String> {
+    if !claude_usage::is_claude(&id) { return Err("Unknown Claude account".into()); }
+    claude_web::off_ui(move || claude_web::close(&app, &id)).await
 }
 
 #[tauri::command]
-fn fit_quota_widget(app: AppHandle, height: f64) {
-    if !height.is_finite() { return; }
+fn fit_quota_widget(app: AppHandle, height: f64, width: f64) {
+    if !height.is_finite() || !width.is_finite() { return; }
     if let Some(window) = app.get_webview_window("quota_widget") {
         let limit = window.current_monitor().ok().flatten().map(|monitor|
-            (monitor.work_area().size.height as f64 / monitor.scale_factor() - 24.0).max(300.0)).unwrap_or(522.0);
-        let _ = window.set_size(LogicalSize::new(416.0, height.clamp(300.0, limit.min(522.0))));
+            (monitor.work_area().size.height as f64 / monitor.scale_factor() - 24.0).max(300.0)).unwrap_or(720.0);
+        let (width, height) = (width.clamp(180.0, 416.0), height.clamp(120.0, limit));
+        let _ = window.set_size(LogicalSize::new(width, height));
+        // Windows can add room for a title bar that this window does not have. Ask again without it,
+        // because an empty strip is obvious in the smallest view.
+        if let (Ok(actual), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+            let extra = f64::from(actual.height) / scale - height;
+            if extra > 2.0 && extra < 60.0 { let _ = window.set_size(LogicalSize::new(width, height - extra)); }
+        }
         constrain_popup(&window);
     }
 }
@@ -1341,7 +1462,9 @@ fn open_panel_view(app: &AppHandle, view: &str) {
 
 #[tauri::command]
 fn drag_widget(app: AppHandle, core: State<Arc<Core>>, x: f64, y: f64) {
-    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || y > 44.0 { return; }
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 { return; }
+    // The title area, or anywhere in the smallest view, which has no title area
+    if y > 44.0 && !core.settings.lock().unwrap().widget_mini { return; }
     if let Some(w) = app.get_webview_window("quota_widget") {
         if core.widget_dragging.swap(true, Ordering::SeqCst) { return; }
         #[cfg(windows)]
@@ -1431,8 +1554,8 @@ pub fn run() {
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
             let config_file = app.path().app_config_dir()?.join("settings.json");
-            app.manage(claude_web::Client::new(app.path().app_config_dir()?.join("claude-web")));
-            app.manage(claude_usage::Client::default());
+            app.manage(claude_web::Clients::new(&app.path().app_config_dir()?));
+            app.manage(claude_usage::Clients::default());
             let log_dir = app.path().app_log_dir()?;
             let mut settings: Settings = std::fs::read(&config_file).ok()
                 .and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
@@ -1441,6 +1564,7 @@ pub fn run() {
                 settings: Mutex::new(settings),
                 status: Mutex::new(HashMap::new()),
                 quotas: Mutex::new(HashMap::new()),
+                claude_accounts: Mutex::new(HashMap::new()),
                 quota_refreshing: AtomicBool::new(false),
                 quota_refresh_after_ping: AtomicBool::new(false),
                 quota_last_refresh: AtomicI64::new(0),
@@ -1604,7 +1728,11 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("failed to start Earlybolt")
         .run(|app, e| {
-            if let tauri::RunEvent::Exit = e { claude_web::shutdown(app); }
+            if let tauri::RunEvent::Exit = e {
+                // Take the windows off the screen first; closing the hidden browsers can take seconds.
+                for window in app.webview_windows().values() { let _ = window.hide(); }
+                claude_web::shutdown(app);
+            }
             // A tray app keeps running after its windows close
             if let tauri::RunEvent::ExitRequested { api, code: None, .. } = e {
                 api.prevent_exit();
