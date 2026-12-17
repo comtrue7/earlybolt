@@ -462,3 +462,33 @@ test('Claude coupons show their kind, and a CLI-only account explains how to see
   elements.get('coupon-hint-claude').onclick();
   assert.equal(elements.get('claudeHelp').open, true);
 });
+
+test('the smallest view shows numbers only and returns to the previous view', async () => {
+  const now = 1_800_000_000;
+  const { elements, calls, document } = await widget({now, widget_mini:true, widget_compact:true, widget_pinned:true, quotas: {
+    claude: {error:'CLAUDE_USAGE_UNAVAILABLE'},
+    claude_b: {source:'claude_web', five_hour:{remaining_percent:0, resets_at:now+5040}, weekly:{remaining_percent:39, resets_at:now+90000},
+      model_limits:[{name:'Fable', remaining_percent:28, resets_at:now+90000}], reset_credits:{available_count:2, credits:null}},
+    codex: {five_hour:{remaining_percent:79}, weekly:{remaining_percent:0, resets_at:now+3*86400}},
+    codex_b: {error:'CODEX_ACCOUNT_MISMATCH: switched', five_hour:{remaining_percent:48}}
+  }, tools: [{id:'claude', installed:true, logged_in:false}, {id:'claude_b', installed:true, logged_in:true}, {id:'codex', installed:true, logged_in:true}, {id:'codex_b', installed:true, logged_in:true}]});
+  assert.equal(document.body.dataset.view, 'ultra');
+  const html = elements.get('ultraRows').innerHTML;
+  assert.equal((html.match(/class="ultra-row"/g) || []).length, 4);
+  assert.match(html, />1:24</);
+  assert.match(html, />3일</);
+  assert.match(html, />28</);
+  assert.match(html, /ultra-action-claude"[^>]*>로그인</);
+  assert.doesNotMatch(html, /48|undefined|NaN/);
+  assert.equal(elements.get('ultraModel').textContent, 'Fable');
+  assert.ok(calls.some(([name, args]) => name === 'fit_quota_widget' && args.width === 236 && args.height === 144));
+  elements.get('ultra').mousedown({button:0, clientX:50, clientY:100, target:{closest:() => null}, preventDefault() {}});
+  assert.ok(calls.some(([name, args]) => name === 'drag_widget' && args.y === 100));
+  await elements.get('ultra-coupon-claude_b').onclick();
+  assert.equal(document.body.dataset.view, 'minimal');
+  assert.equal(elements.get('resetCreditsDialog').open, true);
+  await elements.get('viewUltra').onclick();
+  assert.equal(document.body.dataset.view, 'ultra');
+  await elements.get('ultraClose').onclick();
+  assert.ok(calls.some(([name, args]) => name === 'set_widget_visible' && args.show === false));
+});

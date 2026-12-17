@@ -21,6 +21,7 @@
       <div class="view-picker" role="group" aria-label="위젯 보기">
         <button id="viewNormal" type="button" aria-pressed="true">일반</button>
         <button id="viewMinimal" type="button" aria-pressed="false">미니멀</button>
+        <button id="viewUltra" type="button" aria-pressed="false">초미니멀</button>
       </div>
       <div class="clock"><span>현재</span><time id="currentTime" aria-live="off">--:--:--</time></div>
     </div>
@@ -31,6 +32,17 @@
     <section class="account" id="quotaB" aria-label="Codex B 사용량"></section>
     <footer><span id="synced" aria-live="polite">사용량을 기다리는 중</span><button id="reload" type="button" title="사용량 새로 고침" aria-label="사용량 새로 고침"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.5-2L20 8M4 16l2.4 3A7 7 0 0 0 17.9 17"/></svg></button></footer>
   </main>
+  <section id="ultra" aria-label="초미니멀 잔여량">
+    <div class="ultra-head">
+      <div class="ultra-captions" aria-hidden="true"><span></span><span>5시간</span><span>주간</span><span id="ultraModel"></span></div>
+      <div class="ultra-tools"><span id="ultraSynced"></span>
+        <button id="ultraPin" type="button" aria-label="화면에 고정"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m9 3 6 0-1 7 4 4H6l4-4-1-7ZM12 14v7"/></svg></button>
+        <button id="ultraExpand" type="button" aria-label="넓게 보기" title="넓게 보기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-7 7M10 20H4v-6M4 20l7-7"/></svg></button>
+        <button id="ultraClose" type="button" aria-label="위젯 닫기" title="위젯 닫기"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></button>
+      </div>
+    </div>
+    <div id="ultraRows"></div>
+  </section>
   <dialog id="claudeHelp" aria-labelledby="claudeHelpTitle">
     <h2 id="claudeHelpTitle">Claude 사용량 연결</h2>
     <p id="claudeHelpText"></p>

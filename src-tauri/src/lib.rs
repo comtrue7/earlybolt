@@ -88,6 +88,10 @@ struct Settings {
     quota_widget: bool,
     widget_pinned: bool,
     widget_compact: bool,
+    /// Smallest view: numbers only. widget_compact keeps the view to return to.
+    widget_mini: bool,
+    /// Browser for the Claude web sign-in window: "chrome" or "edge"
+    web_browser: String,
     show_time_in_tray: bool,
     wake_enabled: bool,
     /// Latest slot already handled, so a slot never fires twice
@@ -110,6 +114,8 @@ impl Default for Settings {
             quota_widget: false,
             widget_pinned: false,
             widget_compact: false,
+            widget_mini: false,
+            web_browser: "chrome".into(),
             show_time_in_tray: false,
             wake_enabled: false,
             last_slot: Local::now().timestamp(),
@@ -304,6 +310,8 @@ mod quota_tests {
         assert!(!settings.quota_widget);
         assert!(!settings.widget_pinned);
         assert!(!settings.widget_compact);
+        assert!(!settings.widget_mini);
+        assert_eq!(settings.web_browser, "chrome");
         assert_eq!(settings.lang, "ko");
     }
 
@@ -956,6 +964,8 @@ struct StateDto {
     quota_widget: bool,
     widget_pinned: bool,
     widget_compact: bool,
+    widget_mini: bool,
+    web_browser: String,
     widget_hotkey: bool,
     quota_refreshing: bool,
     claude_connection: HashMap<&'static str, claude_usage::ConnectionStatus>,
@@ -1004,6 +1014,8 @@ fn get_state(app: AppHandle, core: State<Arc<Core>>) -> StateDto {
         quota_widget: s.quota_widget,
         widget_pinned: s.widget_pinned,
         widget_compact: s.widget_compact,
+        widget_mini: s.widget_mini,
+        web_browser: s.web_browser.clone(),
         widget_hotkey: core.widget_hotkey.load(Ordering::SeqCst),
         quota_refreshing: core.quota_refreshing.load(Ordering::SeqCst),
         claude_connection: claude_usage::IDS.into_iter().map(|id| (id, claude_usage::connection_status(id))).collect(),
@@ -1396,7 +1408,8 @@ async fn reuse_claude_connection(app: AppHandle, id: String) -> Result<(), Strin
 #[tauri::command]
 async fn connect_claude_web(app: AppHandle, id: String) -> Result<(), String> {
     if !claude_usage::is_claude(&id) { return Err("Unknown Claude account".into()); }
-    claude_web::off_ui(move || claude_web::connect(&app, &id)).await
+    let browser = app.state::<Arc<Core>>().settings.lock().unwrap().web_browser.clone();
+    claude_web::off_ui(move || claude_web::connect(&app, &id, &browser)).await
 }
 
 #[tauri::command]
@@ -1406,12 +1419,19 @@ async fn close_claude_web(app: AppHandle, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-fn fit_quota_widget(app: AppHandle, height: f64) {
-    if !height.is_finite() { return; }
+fn fit_quota_widget(app: AppHandle, height: f64, width: f64) {
+    if !height.is_finite() || !width.is_finite() { return; }
     if let Some(window) = app.get_webview_window("quota_widget") {
         let limit = window.current_monitor().ok().flatten().map(|monitor|
             (monitor.work_area().size.height as f64 / monitor.scale_factor() - 24.0).max(300.0)).unwrap_or(720.0);
-        let _ = window.set_size(LogicalSize::new(416.0, height.clamp(300.0, limit)));
+        let (width, height) = (width.clamp(180.0, 416.0), height.clamp(120.0, limit));
+        let _ = window.set_size(LogicalSize::new(width, height));
+        // Windows can add room for a title bar that this window does not have. Ask again without it,
+        // because an empty strip is obvious in the smallest view.
+        if let (Ok(actual), Ok(scale)) = (window.inner_size(), window.scale_factor()) {
+            let extra = f64::from(actual.height) / scale - height;
+            if extra > 2.0 && extra < 60.0 { let _ = window.set_size(LogicalSize::new(width, height - extra)); }
+        }
         constrain_popup(&window);
     }
 }
@@ -1442,7 +1462,9 @@ fn open_panel_view(app: &AppHandle, view: &str) {
 
 #[tauri::command]
 fn drag_widget(app: AppHandle, core: State<Arc<Core>>, x: f64, y: f64) {
-    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || y > 44.0 { return; }
+    if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 { return; }
+    // The title area, or anywhere in the smallest view, which has no title area
+    if y > 44.0 && !core.settings.lock().unwrap().widget_mini { return; }
     if let Some(w) = app.get_webview_window("quota_widget") {
         if core.widget_dragging.swap(true, Ordering::SeqCst) { return; }
         #[cfg(windows)]

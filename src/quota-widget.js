@@ -3,8 +3,8 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 const accounts = [
-  { id: 'claude', letter: 'C', name: 'Claude 개인', cli: 'Claude Code' },
-  { id: 'claude_b', letter: 'D', name: 'Claude 회사', cli: 'Claude Code' },
+  { id: 'claude', letter: 'C', name: 'Claude 개인', short: '개인', cli: 'Claude Code' },
+  { id: 'claude_b', letter: 'D', name: 'Claude 회사', short: '회사', cli: 'Claude Code' },
   { id: 'codex', letter: 'A', name: 'Codex A', cli: 'Codex' },
   { id: 'codex_b', letter: 'B', name: 'Codex B', cli: 'Codex' },
 ];
@@ -17,7 +17,7 @@ const pad = (value) => String(value).padStart(2, '0');
 let state = null;
 let inFlight = false;
 let message = '';
-let widgetHeight = 0;
+let widgetSize = '';
 let selectedCoupons = null;
 let selectedClaude = 'claude';
 let stateReceivedAt = Date.now();
@@ -145,6 +145,45 @@ function needsWebForCoupons(id, q) {
     && (!web?.enabled || !!web.error?.includes('login required'));
 }
 
+const viewOf = () => state?.widget_mini ? 'ultra' : state?.widget_compact ? 'minimal' : 'normal';
+
+/** One number per limit. An exhausted limit shows when it comes back, which is more useful than 0. */
+function ultraValue(limit, five) {
+  if (!limit || !Number.isFinite(limit.remaining_percent)) return `<span class="ultra-value">—</span>`;
+  const n = Math.max(0, Math.min(100, Math.round(limit.remaining_percent)));
+  const left = n === 0 && Number.isFinite(limit.resets_at) ? Math.ceil((limit.resets_at - nowSeconds()) / 60) : 0;
+  const text = left <= 0 ? n : left >= 1440 ? `${Math.floor(left / 1440)}일` : `${Math.floor(left / 60)}:${pad(left % 60)}`;
+  const remaining = formatRemaining(limit.resets_at);
+  const title = `잔여 ${n}%${remaining ? `, 초기화까지 ${remaining}` : ''}`;
+  return `<span class="ultra-value ${five ? 'five' : ''} ${n <= 15 ? 'low' : n <= 35 ? 'medium' : ''}" title="${title}" aria-label="${title}">${text}</span>`;
+}
+
+function renderUltra() {
+  const models = accounts.map(({ id }) => visibleQuota(id)?.model_limits?.[0]);
+  const hasModel = models.some(Boolean);
+  const rows = accounts.map(({ id, letter, name, short }, i) => {
+    const q = visibleQuota(id), tool = toolOf(id), web = webOf(id);
+    const value = coupons(q?.reset_credits);
+    const hasData = !!(q?.five_hour || q?.weekly);
+    const busy = tool?.busy === 'signing_in';
+    const action = tool?.installed === false && !web?.enabled ? '연결' : tool?.logged_in === false || web?.error?.includes('login required') ? '로그인' : '';
+    const cells = hasData ? `${ultraValue(q.five_hour, true)}${ultraValue(q.weekly)}${!hasModel ? '' : models[i] ? ultraValue(models[i]) : '<span></span>'}`
+      : action && !busy ? `<button class="ultra-action" id="ultra-action-${id}" type="button">${action}</button>` : `<span class="ultra-note">${busy ? '로그인 중' : '수신 대기'}</span>`;
+    const coupon = value?.count ? `<button class="ultra-coupon" id="ultra-coupon-${id}" type="button" title="초기화 쿠폰 ${value.count}회" aria-label="${name} 초기화 쿠폰 ${value.count}회 보기">${value.count}</button>` : '';
+    return `<div class="ultra-row"><span class="ultra-name" title="${esc([name, q?.account_email || q?.account_organization].filter(Boolean).join('\n'))}"><span class="account-dot ${letter}"></span>${short || name}${coupon}</span>${cells}</div>`;
+  });
+  $('ultra').classList.toggle('has-model', hasModel);
+  $('ultraModel').textContent = models.find(Boolean)?.name || '';
+  $('ultraRows').innerHTML = rows.join('');
+  $('ultraPin').classList.toggle('active', !!state?.widget_pinned);
+  $('ultraPin').title = state?.widget_pinned ? '고정 해제' : '화면에 고정';
+  for (const { id } of accounts) {
+    if (rows.some(row => row.includes(`"ultra-coupon-${id}"`))) $(`ultra-coupon-${id}`).onclick = async () => { await setUltra(false); showCoupons(id); };
+    if (rows.some(row => row.includes(`"ultra-action-${id}"`))) $(`ultra-action-${id}`).onclick = async () => { await setUltra(false); if (isClaude(id)) showClaudeHelp(id); };
+  }
+  return hasModel ? 236 : 198;
+}
+
 const visibleQuota = (id) => {
   const q = state?.quotas?.[id];
   return !isClaude(id) && (q?.error?.startsWith('CODEX_') || toolOf(id)?.busy === 'signing_in') ? null : q;
@@ -157,7 +196,7 @@ function claudeHelpText() {
   const intro = company ? '개인 계정과 분리된 전용 프로필에 회사 계정을 연결합니다. 로그인할 때 회사 계정인지 확인하세요.\n\n' : '';
   const login = expired && !company ? 'Claude Code 로그인이 만료되었습니다. CLI 로그인을 눌러 다시 로그인하세요.\n\n' : '';
   const prefix = existing && !expired ? '기존 Claude Code 연결을 사용할 수 있습니다. 다시 로그인할 필요 없이 기존 연결 사용을 누르세요.\n위젯을 열 때와 5분마다 CLI에서 사용량을 직접 조회합니다. 채팅 입력은 필요하지 않습니다.\n\n' : '';
-  return intro + login + prefix + '초기화 쿠폰(리셋권)은 웹 계정을 연결해야 표시됩니다. 예약 호출은 로그인한 Claude Code CLI로 실행합니다.\n일반 Edge 또는 Chrome의 전용 창에서 처음 한 번 로그인하고 수락까지 마쳐주세요.\n세션을 PC에 저장하고 사용량을 자동 갱신합니다.\n로그아웃하거나 세션이 만료되면 다시 로그인해야 합니다.';
+  return intro + login + prefix + '초기화 쿠폰(리셋권)은 웹 계정을 연결해야 표시됩니다. 예약 호출은 로그인한 Claude Code CLI로 실행합니다.\n설정에서 고른 브라우저(Chrome 또는 Edge)의 전용 창에서 처음 한 번 로그인하고 수락까지 마쳐주세요.\n세션을 PC에 저장하고 사용량을 자동 갱신합니다.\n로그아웃하거나 세션이 만료되면 다시 로그인해야 합니다.';
 }
 
 function claudeRefreshError(code) {
@@ -258,12 +297,13 @@ function renderAccount({ id, letter, name, cli }) {
 }
 
 function render() {
-  const compact = !!state?.widget_compact;
-  document.body.dataset.view = compact ? 'minimal' : 'normal';
-  $('viewNormal').setAttribute('aria-pressed', String(!compact));
+  const view = viewOf(), compact = view === 'minimal';
+  document.body.dataset.view = view;
+  $('viewNormal').setAttribute('aria-pressed', String(view === 'normal'));
   $('viewMinimal').setAttribute('aria-pressed', String(compact));
   $('viewNormal').disabled = changingView;
   $('viewMinimal').disabled = changingView;
+  $('viewUltra').disabled = changingView;
   accounts.forEach(renderAccount);
   const timestamps = accounts.map(({ id }) => {
     const q = state?.quotas?.[id];
@@ -271,6 +311,7 @@ function render() {
   });
   const newest = Math.max(0, ...timestamps);
   $('synced').textContent = message || (state?.quota_refreshing ? '사용량 갱신 중' : newest ? `${shortDate(newest, false)} 수신` : '사용량을 기다리는 중');
+  $('ultraSynced').textContent = newest ? `${shortDate(newest, false)} 수신` : '';
   $('shortcut').textContent = state?.widget_hotkey === false ? '트레이로 열기' : 'Ctrl+Alt+Q';
   $('pin').classList.toggle('active', !!state?.widget_pinned);
   $('pin').setAttribute('aria-pressed', String(!!state?.widget_pinned));
@@ -284,8 +325,9 @@ function render() {
     return coupons(q?.reset_credits)?.count || needsWebForCoupons(id, q);
   }).length;
   const modelRows = accounts.reduce((sum, { id }) => sum + (modelMarkup(visibleQuota(id)?.model_limits).match(/class="model-limit/g) || []).length, 0);
-  const height = compact ? 392 + modelRows * 26 : 528 + (couponRows + modelRows) * 30;
-  if (height !== widgetHeight) { widgetHeight = height; invoke('fit_quota_widget', { height }).catch(console.warn); }
+  const width = view === 'ultra' ? renderUltra() : 416;
+  const height = view === 'ultra' ? 144 : compact ? 392 + modelRows * 26 : 528 + (couponRows + modelRows) * 30;
+  if (`${width}x${height}` !== widgetSize) { widgetSize = `${width}x${height}`; invoke('fit_quota_widget', { height, width }).catch(console.warn); }
   updateTimes();
 }
 
@@ -297,14 +339,17 @@ async function refresh() {
   finally { inFlight = false; if (state) render(); }
 }
 
-async function setCompact(compact) {
-  if (changingView || !!state?.widget_compact === compact) return;
+async function changeView(patch) {
+  if (changingView || Object.entries(patch).every(([key, value]) => !!state?.[key] === value)) return;
   changingView = true;
   render();
-  try { await invoke('update_settings', { patch: { widget_compact: compact } }); }
+  try { await invoke('update_settings', { patch }); }
   catch (error) { message = String(error); }
   finally { changingView = false; await refresh(); }
 }
+const setCompact = (compact) => changeView({ widget_compact: compact });
+// Leaving the smallest view returns to whichever of the other two was used before it.
+const setUltra = (on) => changeView({ widget_mini: on });
 async function connectClaude() {
   try {
     await invoke('connect_claude_web', { id: selectedClaude });
@@ -323,6 +368,10 @@ $('home').onclick = () => invoke('open_home').catch(console.warn);
 $('settings').onclick = () => invoke('open_settings');
 $('viewNormal').onclick = () => setCompact(false);
 $('viewMinimal').onclick = () => setCompact(true);
+$('viewUltra').onclick = () => setUltra(true);
+$('ultraExpand').onclick = () => setUltra(false);
+$('ultraPin').onclick = () => $('pin').onclick();
+$('ultraClose').onclick = () => $('close').onclick();
 $('close').onclick = () => invoke('set_widget_visible', { show: false });
 $('closeClaudeHelp').onclick = () => $('claudeHelp').close();
 $('reconnectClaude').onclick = connectClaude;
@@ -348,12 +397,14 @@ $('closeClaudeWindow').onclick = async () => {
   await refresh();
 };
 $('closeResetCredits').onclick = () => $('resetCreditsDialog').close();
-$('dragbar').addEventListener('mousedown', (event) => {
+const startDrag = (event) => {
   if (event.button === 0 && !event.target.closest('button')) {
     event.preventDefault();
     invoke('drag_widget', { x: event.clientX, y: event.clientY }).catch(console.warn);
   }
-});
+};
+$('dragbar').addEventListener('mousedown', startDrag);
+$('ultra').addEventListener('mousedown', startDrag);
 document.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && !$('claudeHelp').open && !$('resetCreditsDialog').open) invoke('set_widget_visible', { show: false });
 });

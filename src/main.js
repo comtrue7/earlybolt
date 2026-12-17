@@ -100,7 +100,8 @@ function renderHome() {
 function claudeWebRow(s, id, q) {
   const ko = s.lang === "ko", web = s.claude_web?.[id];
   const who = q?.source !== "claude_web" ? [q?.account_email, q?.account_organization].filter(Boolean).join(" / ") : "";
-  const text = web?.checked_at && !web.error ? (ko ? "연결됨" : "connected")
+  const name = web?.browser === "chrome" ? "Chrome" : "Edge";
+  const text = web?.checked_at && !web.error ? (ko ? `연결됨 (${name})` : `connected (${name})`)
     : web?.enabled ? (ko ? "수신 대기" : "waiting for usage") : (ko ? "선택 연결, 초기화 쿠폰 표시에 필요" : "optional, needed for reset coupons");
   const choose = web?.window_open && web.multiple_organizations
     ? (ko ? "연결 창에서 조직을 선택한 뒤 창을 닫으세요" : "Choose the organization in the window, then close it") : "";
@@ -155,6 +156,8 @@ function renderSettings() {
   }
 
   const mac = s.os === "macos";
+  $("webBrowserRow").style.display = mac ? "none" : "";
+  for (const b of $("webBrowser").children) b.classList.toggle("on", b.dataset.browser === s.web_browser);
   $("modeMini").textContent = mac ? T.miniMac : T.miniWin;
   $("modeLaptop").textContent = mac ? T.laptopMac : T.laptopWin;
   for (const b of $("mode").children) b.classList.toggle("on", b.dataset.mode === s.mode);
@@ -248,6 +251,7 @@ function submitCode() {
   const code = $("code-agy") ? $("code-agy").value : "";
   if (code.trim()) invoke("submit_code", { code }).then(refresh).catch((err) => alert(err));
 }
+$("webBrowser").onclick = (e) => { const b = e.target.dataset.browser; if (b) patch({ web_browser: b }); };
 $("mode").onclick = (e) => { const m = e.target.dataset.mode; if (m) patch({ mode: m }); };
 $("wakeOn").onclick = async () => { await invoke("set_wake", { on: true }); refresh(); };
 $("wakeOff").onclick = async () => { await invoke("set_wake", { on: false }); refresh(); };

@@ -21,9 +21,17 @@ impl Clients {
     pub fn get(&self, id: &str) -> &Client { &self.0[usize::from(id == "claude_b")] }
 }
 
+/// Edge keeps the folder used before the browser could be chosen, so its sign-in stays valid.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn profile_folder(browser: &str) -> &'static str {
+    if browser == "chrome" { "browser-profile-chrome" } else { "browser-profile" }
+}
+
 pub struct Client {
     directory: PathBuf,
     enabled: AtomicBool,
+    /// The browser this account signed in with. A changed setting applies from the next connection.
+    browser_name: Mutex<String>,
     snapshot: Mutex<Option<Value>>,
     error: Mutex<Option<String>>,
     refresh_requested: AtomicBool,
@@ -43,16 +51,20 @@ pub struct Status {
     window_open: bool,
     multiple_organizations: bool,
     organization: Option<String>,
+    browser: String,
 }
 
 impl Client {
     pub fn new(directory: PathBuf) -> Self {
-        let enabled = directory.join("enabled").is_file();
+        // The marker holds the browser name; older versions wrote "1" and preferred Edge.
+        let marker = std::fs::read_to_string(directory.join("enabled")).ok();
+        let browser_name = if marker.as_deref() == Some("chrome") { "chrome" } else { "edge" };
+        let enabled = marker.is_some();
         let snapshot = std::fs::read(directory.join("usage.json")).ok()
             .filter(|bytes| bytes.len() < 32768)
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
             .and_then(|value| sanitize(&value).ok());
-        Self { directory, enabled: AtomicBool::new(enabled), snapshot: Mutex::new(snapshot), error: Mutex::new(None),
+        Self { directory, enabled: AtomicBool::new(enabled), browser_name: Mutex::new(browser_name.into()), snapshot: Mutex::new(snapshot), error: Mutex::new(None),
             refresh_requested: AtomicBool::new(false), multiple_organizations: AtomicBool::new(false), window_open: AtomicBool::new(false), reopen_after: AtomicI64::new(0),
             #[cfg(windows)]
             browser: Mutex::new(None) }
@@ -73,7 +85,7 @@ impl Client {
     pub fn status(&self) -> Status {
         let enabled = self.enabled();
         let snapshot = enabled.then(|| self.snapshot().ok()).flatten();
-        Status { enabled, checked_at: snapshot.as_ref().and_then(|v| v["checked_at"].as_i64()),
+        Status { enabled, browser: self.browser_name.lock().unwrap().clone(), checked_at: snapshot.as_ref().and_then(|v| v["checked_at"].as_i64()),
             organization: snapshot.as_ref().and_then(|v| v["organization"].as_str().map(String::from)),
             multiple_organizations: self.multiple_organizations.load(Ordering::SeqCst),
             error: self.error.lock().unwrap().clone(),
@@ -116,7 +128,7 @@ pub async fn off_ui<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> 
     tauri::async_runtime::spawn_blocking(work).await.map_err(|_| "Claude connection task failed".to_string())?
 }
 
-pub fn connect(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn connect(app: &AppHandle, id: &str, preferred: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         let clients = app.state::<Clients>();
@@ -124,9 +136,10 @@ pub fn connect(app: &AppHandle, id: &str) -> Result<(), String> {
         let mut slot = client.browser.lock().unwrap();
         if let Some(browser) = slot.as_mut() { browser.close()?; }
         *slot = None;
-        let browser = crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), true)?;
+        let (browser, name) = crate::claude_browser::Browser::start(&client.directory, preferred, true)?;
         *slot = Some(browser);
-        std::fs::write(client.directory.join("enabled"), b"1").map_err(|_| "Could not save Claude connection")?;
+        *client.browser_name.lock().unwrap() = name.into();
+        std::fs::write(client.directory.join("enabled"), name).map_err(|_| "Could not save Claude connection")?;
         client.enabled.store(true, Ordering::SeqCst);
         client.window_open.store(true, Ordering::SeqCst);
         client.refresh_requested.store(true, Ordering::SeqCst);
@@ -138,7 +151,7 @@ pub fn connect(app: &AppHandle, id: &str) -> Result<(), String> {
         Ok(())
     }
     #[cfg(not(windows))]
-    { let _ = (app, id); Err("Claude browser connection is available on Windows".into()) }
+    { let _ = (app, id, preferred); Err("Claude browser connection is available on Windows".into()) }
 }
 
 pub fn close(app: &AppHandle, id: &str) -> Result<(), String> {
@@ -250,7 +263,8 @@ pub fn start(app: &AppHandle) {
                         client.reopen_after.store(chrono::Utc::now().timestamp() + 300, Ordering::SeqCst);
                     }
                     if slot.is_none() && chrono::Utc::now().timestamp() >= client.reopen_after.load(Ordering::SeqCst) {
-                        *slot = Some(crate::claude_browser::Browser::start(&client.directory.join("browser-profile"), false)?);
+                        let name = client.browser_name.lock().unwrap().clone();
+                        *slot = Some(crate::claude_browser::Browser::start(&client.directory, &name, false)?.0);
                     }
                     let Some(browser) = slot.as_mut() else { return Ok(false) };
                     let response = browser.collect(client.refresh_requested.swap(false, Ordering::SeqCst))?;
@@ -317,6 +331,20 @@ mod tests {
         assert!(clients.get("claude_b").directory.ends_with("claude-web-b"));
         clients.get("claude_b").enabled.store(true, Ordering::SeqCst);
         assert!(!clients.get("claude").enabled());
+    }
+    #[test]
+    fn a_connection_remembers_its_browser_and_older_ones_stay_on_edge() {
+        assert_ne!(profile_folder("chrome"), profile_folder("edge"));
+        let directory = std::env::temp_dir().join(format!("earlybolt-browser-name-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).unwrap();
+        assert!(!Client::new(directory.clone()).enabled());
+        for (marker, browser) in [("1", "edge"), ("edge", "edge"), ("chrome", "chrome")] {
+            std::fs::write(directory.join("enabled"), marker).unwrap();
+            let client = Client::new(directory.clone());
+            assert!(client.enabled());
+            assert_eq!(client.status().browser, browser);
+        }
+        std::fs::remove_dir_all(directory).unwrap();
     }
     #[test]
     fn coupons_survive_a_reload_but_not_an_organization_change_or_a_finished_page() {

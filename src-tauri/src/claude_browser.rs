@@ -98,15 +98,15 @@ fn rpc(port: u16, url: &str, method: &str, params: Value) -> Result<Value, Strin
     Err("Claude browser request timed out".into())
 }
 
-pub fn find_browser() -> Option<PathBuf> {
-    for key in ["ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA"] {
-        let Some(root) = std::env::var_os(key) else { continue };
-        for relative in ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"] {
-            let candidate = PathBuf::from(&root).join(relative);
-            if candidate.is_file() { return Some(candidate); }
-        }
-    }
-    None
+const CHROME: &str = "Google/Chrome/Application/chrome.exe";
+const EDGE: &str = "Microsoft/Edge/Application/msedge.exe";
+
+/// The preferred browser if it is installed, otherwise the other one. Returns its path and name.
+pub fn find_browser(preferred: &str) -> Option<(PathBuf, &'static str)> {
+    let order = if preferred == "edge" { [(EDGE, "edge"), (CHROME, "chrome")] } else { [(CHROME, "chrome"), (EDGE, "edge")] };
+    order.into_iter().find_map(|(relative, name)| ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"].into_iter()
+        .filter_map(std::env::var_os).map(|root| PathBuf::from(root).join(relative))
+        .find(|path| path.is_file()).map(|path| (path, name)))
 }
 
 /// The usage page keeps its reset coupons from the time it was loaded, so reload it now and then.
@@ -120,9 +120,11 @@ fn is_usage_address(url: &tauri::Url) -> bool {
 
 pub struct Browser { child: Child, port: u16, socket: String, pub visible: bool, opened_usage: Option<Instant>, loaded: Instant }
 impl Browser {
-    pub fn start(profile: &Path, visible: bool) -> Result<Self, String> {
-        let exe = find_browser().ok_or("Install Microsoft Edge or Google Chrome for Claude web connection")?;
-        Self::launch(&exe, profile, visible, USAGE_URL)
+    /// Start the account's browser. Chrome and Edge cannot share a profile, so each has its own folder.
+    pub fn start(directory: &Path, preferred: &str, visible: bool) -> Result<(Self, &'static str), String> {
+        let (exe, name) = find_browser(preferred).ok_or("Install Google Chrome or Microsoft Edge for Claude web connection")?;
+        let browser = Self::launch(&exe, &directory.join(crate::claude_web::profile_folder(name)), visible, USAGE_URL)?;
+        Ok((browser, name))
     }
 
     fn launch(exe: &Path, profile: &Path, visible: bool, url: &str) -> Result<Self, String> {
@@ -230,7 +232,7 @@ mod tests {
     }
     #[test]
     fn normal_browser_transport_can_evaluate_and_close_a_fresh_hidden_profile() {
-        let exe = find_browser().expect("A browser is required for the Windows integration test");
+        let (exe, _) = find_browser("chrome").expect("A browser is required for the Windows integration test");
         let profile = std::env::temp_dir().join(format!("earlybolt-browser-test-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap()));
         let mut browser = Browser::launch(&exe, &profile, false, "about:blank").unwrap();
         let pages = Request::json(browser.port, "/json/list").unwrap();
