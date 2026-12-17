@@ -25,7 +25,8 @@
       <div class="clock"><span>현재</span><time id="currentTime" aria-live="off">--:--:--</time></div>
     </div>
     <div class="columns"><span>계정</span><span>5시간</span><span>주간</span></div>
-    <section class="account" id="quotaC" aria-label="Claude 사용량"></section>
+    <section class="account" id="quotaC" aria-label="Claude 개인 사용량"></section>
+    <section class="account" id="quotaD" aria-label="Claude 회사 사용량"></section>
     <section class="account" id="quotaA" aria-label="Codex A 사용량"></section>
     <section class="account" id="quotaB" aria-label="Codex B 사용량"></section>
     <footer><span id="synced" aria-live="polite">사용량을 기다리는 중</span><button id="reload" type="button" title="사용량 새로 고침" aria-label="사용량 새로 고침"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5M6.1 7a7 7 0 0 1 11.5-2L20 8M4 16l2.4 3A7 7 0 0 0 17.9 17"/></svg></button></footer>
@@ -35,6 +36,7 @@
     <p id="claudeHelpText"></p>
     <p id="claudeWebStatus" class="hint"></p>
     <div class="dialog-actions">
+      <button id="loginClaude" type="button" hidden>CLI 로그인</button>
       <button id="reuseClaude" type="button" hidden>기존 연결 사용</button>
       <button id="reconnectClaude" type="button">웹 계정 연결</button>
       <button id="closeClaudeWindow" type="button" hidden>로그인 창 닫기</button>

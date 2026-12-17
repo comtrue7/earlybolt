@@ -3,10 +3,15 @@ const { invoke } = window.__TAURI__.core;
 const { listen } = window.__TAURI__.event;
 const $ = (id) => document.getElementById(id);
 const accounts = [
-  { id: 'claude', letter: 'C', name: 'Claude', cli: 'Claude Code' },
+  { id: 'claude', letter: 'C', name: 'Claude 개인', cli: 'Claude Code' },
+  { id: 'claude_b', letter: 'D', name: 'Claude 회사', cli: 'Claude Code' },
   { id: 'codex', letter: 'A', name: 'Codex A', cli: 'Codex' },
   { id: 'codex_b', letter: 'B', name: 'Codex B', cli: 'Codex' },
 ];
+const isClaude = (id) => id === 'claude' || id === 'claude_b';
+const webOf = (id) => state?.claude_web?.[id];
+const connectionOf = (id) => state?.claude_connection?.[id];
+const toolOf = (id) => state?.tools?.find((tool) => tool.id === id);
 const esc = (value) => String(value).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const pad = (value) => String(value).padStart(2, '0');
 let state = null;
@@ -14,6 +19,7 @@ let inFlight = false;
 let message = '';
 let widgetHeight = 0;
 let selectedCoupons = null;
+let selectedClaude = 'claude';
 let stateReceivedAt = Date.now();
 let changingView = false;
 
@@ -43,7 +49,7 @@ function couponMarkup(id, summary, compact = false) {
   const value = coupons(summary);
   if (!value?.count) return '';
   if (compact) return `<button class="coupon-mini" id="coupons-${id}" aria-label="초기화 쿠폰 ${value.count}회, 만료일 보기">쿠폰 ${value.count}</button>`;
-  const dates = value.rows.map(row => couponExpiry(row, true));
+  const dates = value.rows.map(row => [row.kind_label, couponExpiry(row, true)].filter(Boolean).join(' '));
   const nearest = couponExpiry(value.rows[0]);
   return `<button class="coupons" id="coupons-${id}" title="${esc(dates.join('\n') || '전체 쿠폰 보기')}"><strong>초기화 ${value.count}회</strong><span>${esc(nearest)}</span><span aria-hidden="true">›</span></button>`;
 }
@@ -60,9 +66,9 @@ function renderCouponDialog() {
   const tool = state?.tools?.find(item => item.id === selectedCoupons);
   const value = q?.error?.startsWith('CODEX_') || tool?.busy === 'signing_in' ? null : coupons(q?.reset_credits);
   $('resetCreditsTitle').textContent = `${account?.name || ''} 초기화 쿠폰`;
-  $('resetCreditsInfo').textContent = [q?.account_email, value ? `사용 가능 ${value.count}회` : '계정 연결과 쿠폰 정보를 확인하세요'].filter(Boolean).join('\n');
+  $('resetCreditsInfo').textContent = [q?.account_email || q?.account_organization, value ? `사용 가능 ${value.count}회` : '계정 연결과 쿠폰 정보를 확인하세요'].filter(Boolean).join('\n');
   const rows = value?.rows.slice(0, value.count) || [];
-  $('resetCreditsList').innerHTML = rows.map((row, i) => `<li><span>쿠폰 ${i + 1}</span><strong>${esc(couponExpiry(row, true))}</strong></li>`).join('');
+  $('resetCreditsList').innerHTML = rows.map((row, i) => `<li><span>${esc(row.kind_label || `쿠폰 ${i + 1}`)}</span><strong>${esc(couponExpiry(row, true))}</strong></li>`).join('');
   $('resetCreditsNote').textContent = value && value.count > rows.length
     ? `추가 ${value.count - rows.length}회는 서비스에서 만료일을 제공하지 않았습니다.`
     : '만료 시각은 PC의 현지 시각으로 표시합니다. 날짜를 해석할 수 없는 경우 서비스에 표시된 문구를 그대로 보여줍니다.';
@@ -122,10 +128,36 @@ function quotaCell(w, weekly, waiting) {
   return `<div class="quota-cell ${color}"><span class="percent">${n}%</span><div class="track"><div class="fill" style="width:${n}%"></div></div>${resetMarkup(w.resets_at, weekly)}</div>`;
 }
 
+/** Weekly limits for a single model, such as Fable on premium seats. The service decides who has one. */
+function modelMarkup(limits) {
+  return (Array.isArray(limits) ? limits : []).filter(limit => Number.isFinite(limit?.remaining_percent)).map(limit => {
+    const n = Math.max(0, Math.min(100, Math.round(limit.remaining_percent)));
+    const color = n <= 15 ? 'low' : n <= 35 ? 'medium' : '';
+    const name = esc(limit.name);
+    return `<div class="model-limit ${color}" title="${name} 주간 한도 잔여 ${n}%"><span class="model-name">${name} 주간</span><span class="model-meter"><strong class="model-percent">${n}%</strong><span class="track"><span class="fill" style="width:${n}%"></span></span></span>${resetMarkup(limit.resets_at, true)}</div>`;
+  }).join('');
+}
+
+/** Coupons exist only on the web usage page, so say how to see them when only the CLI is connected. */
+function needsWebForCoupons(id, q) {
+  const web = webOf(id);
+  return isClaude(id) && !!(q?.five_hour || q?.weekly) && !q.reset_credits
+    && (!web?.enabled || !!web.error?.includes('login required'));
+}
+
+const visibleQuota = (id) => {
+  const q = state?.quotas?.[id];
+  return !isClaude(id) && (q?.error?.startsWith('CODEX_') || toolOf(id)?.busy === 'signing_in') ? null : q;
+};
+
 function claudeHelpText() {
-  const existing = state?.tools?.some(t => t.id === 'claude' && t.logged_in === true) || state?.claude_connection?.configured;
-  const prefix = existing ? '기존 Claude Code 연결을 사용할 수 있습니다. 다시 로그인할 필요 없이 기존 연결 사용을 누르세요.\n위젯을 열 때와 5분마다 CLI에서 사용량을 직접 조회합니다. 채팅 입력은 필요하지 않습니다.\n\n' : '';
-  return prefix + '웹 계정 연결은 잔여량 조회용입니다. 예약 호출은 설정에서 로그인한 Claude Code CLI로 실행합니다.\n데스크톱 및 웹의 잔여량을 확인하려면 웹 계정 연결을 선택하세요.\n일반 Edge 또는 Chrome의 전용 창에서 처음 한 번 로그인하고 수락까지 마쳐주세요.\n세션을 PC에 저장하고 사용량을 자동 갱신합니다.\n로그아웃하거나 세션이 만료되면 다시 로그인해야 합니다.';
+  const id = selectedClaude, company = id === 'claude_b';
+  const existing = toolOf(id)?.logged_in === true || connectionOf(id)?.configured;
+  const expired = toolOf(id)?.installed && toolOf(id)?.logged_in === false;
+  const intro = company ? '개인 계정과 분리된 전용 프로필에 회사 계정을 연결합니다. 로그인할 때 회사 계정인지 확인하세요.\n\n' : '';
+  const login = expired && !company ? 'Claude Code 로그인이 만료되었습니다. CLI 로그인을 눌러 다시 로그인하세요.\n\n' : '';
+  const prefix = existing && !expired ? '기존 Claude Code 연결을 사용할 수 있습니다. 다시 로그인할 필요 없이 기존 연결 사용을 누르세요.\n위젯을 열 때와 5분마다 CLI에서 사용량을 직접 조회합니다. 채팅 입력은 필요하지 않습니다.\n\n' : '';
+  return intro + login + prefix + '초기화 쿠폰(리셋권)은 웹 계정을 연결해야 표시됩니다. 예약 호출은 로그인한 Claude Code CLI로 실행합니다.\n일반 Edge 또는 Chrome의 전용 창에서 처음 한 번 로그인하고 수락까지 마쳐주세요.\n세션을 PC에 저장하고 사용량을 자동 갱신합니다.\n로그아웃하거나 세션이 만료되면 다시 로그인해야 합니다.';
 }
 
 function claudeRefreshError(code) {
@@ -138,66 +170,87 @@ function claudeRefreshError(code) {
 }
 
 function claudeWebStatus() {
-  const web = state?.claude_web;
+  const web = webOf(selectedClaude);
   const error = web?.error || '';
   if (error.includes('login required')) return 'Claude 계정으로 로그인을 마쳐주세요.';
   if (error.includes('Select a Claude')) return '연결 창에서 사용할 Claude 조직을 선택하세요.';
   if (error.includes('rate limited')) return '요청이 제한되었습니다. 5분 뒤 자동으로 다시 확인합니다.';
   if (error.includes('request failed')) return '웹 사용량을 받지 못했습니다. 연결 창의 로그인 상태와 네트워크를 확인하세요.';
   if (error && !error.includes('pending')) return `연결 상태: ${error}`;
-  if (web?.checked_at && !error) return '웹 사용량 연결 완료. 로그인 창은 닫아도 됩니다.';
+  if (web?.checked_at && !error) {
+    const name = web.organization ? `\n조직: ${web.organization}` : '';
+    if (web.multiple_organizations && web.window_open) return `조직이 여러 개인 계정입니다. 연결 창에서 사용할 조직을 선택한 뒤 로그인 창을 닫으세요.${name}`;
+    return `웹 사용량 연결 완료. 로그인 창은 닫아도 됩니다.${name}`;
+  }
   return web?.enabled ? '로그인 후 사용량 페이지가 열리면 자동으로 연결을 확인합니다.' : '';
 }
 
-function showClaudeHelp() {
+function renderClaudeHelp() {
+  const id = selectedClaude, tool = toolOf(id);
+  $('claudeHelpTitle').textContent = `${accounts.find(item => item.id === id).name} 사용량 연결`;
   $('claudeHelpText').textContent = claudeHelpText();
   $('claudeWebStatus').textContent = claudeWebStatus();
-  $('closeClaudeWindow').hidden = !state?.claude_web?.window_open;
-  $('reuseClaude').hidden = !state?.tools?.some(t => t.id === 'claude' && t.logged_in === true) && !state?.claude_connection?.configured;
+  $('closeClaudeWindow').hidden = !webOf(id)?.window_open;
+  $('reuseClaude').hidden = tool?.logged_in !== true && !connectionOf(id)?.configured;
+  $('loginClaude').hidden = !tool?.installed || tool.logged_in !== false;
+  $('loginClaude').disabled = !!tool?.busy;
+}
+
+function showClaudeHelp(id) {
+  selectedClaude = id;
+  renderClaudeHelp();
   if (!$('claudeHelp').open) $('claudeHelp').showModal();
 }
 
 function renderAccount({ id, letter, name, cli }) {
   const q = state?.quotas?.[id];
-  const t = state?.tools?.find((tool) => tool.id === id);
-  const accountError = id !== 'claude' && q?.error?.startsWith('CODEX_');
-  const signingIn = id !== 'claude' && t?.busy === 'signing_in';
-  const visible = accountError || signingIn ? null : q;
+  const t = toolOf(id);
+  const claude = isClaude(id);
+  const accountError = !claude && q?.error?.startsWith('CODEX_');
+  const signingIn = !claude && t?.busy === 'signing_in';
+  const visible = visibleQuota(id);
   const hasData = !!(visible?.five_hour || visible?.weekly);
   const compact = !!state?.widget_compact;
-  const awaitingUsage = id === 'claude' && hasData && ['claude_code', 'claude_cli'].includes(q.source)
+  const awaitingUsage = claude && hasData && ['claude_code', 'claude_cli'].includes(q.source)
     && t?.result?.ok && Number.isFinite(q.checked_at) && t.result.at > q.checked_at;
-  const web = state?.claude_web;
-  const configured = !!web?.enabled || !!state?.claude_connection?.configured;
-  const cliConnected = id === 'claude' && (t?.logged_in === true || state?.claude_connection?.configured);
-  let status = hasData ? (id === 'claude' ? (q.source === 'claude_cli' ? 'CLI 자동 조회' : q.source === 'claude_code' ? 'Claude Code' : web?.enabled ? '웹 계정' : 'Claude Code') : q.account_email || `계정 ${letter}`) : '확인 중';
-  if (id === 'claude' && hasData && (state?.now || Date.now() / 1000) - q.checked_at > 3600) status = '이전 사용량';
+  const web = webOf(id);
+  const configured = !!web?.enabled || t?.logged_in === true || !!connectionOf(id)?.configured;
+  const cliExpired = claude && t?.installed === true && t?.logged_in === false && !!connectionOf(id)?.configured;
+  const cliConnected = claude && !cliExpired && (t?.logged_in === true || connectionOf(id)?.configured);
+  let status = hasData ? (claude ? (q.source === 'claude_cli' ? 'CLI 자동 조회' : q.source === 'claude_code' ? 'Claude Code' : web?.enabled ? '웹 계정' : 'Claude Code') : q.account_email || `계정 ${letter}`) : '확인 중';
+  if (claude && hasData && (state?.now || Date.now() / 1000) - q.checked_at > 3600) status = '이전 사용량';
   if (awaitingUsage) status = '새 수치 대기';
-  if (id === 'claude' && !hasData) {
+  if (claude && !hasData) {
     status = t?.busy === 'signing_in' ? 'CLI 로그인 중' : cliConnected ? 'CLI 연결됨'
-      : web?.enabled ? (web.error?.includes('login required') ? '웹 로그인 필요' : '사용량 대기') : '웹 계정 연결';
+      : web?.enabled ? (web.error?.includes('login required') ? '웹 로그인 필요' : '사용량 대기')
+      : cliExpired ? 'CLI 로그인 필요' : id === 'claude_b' ? '회사 계정 연결' : '웹 계정 연결';
   }
-  else if (id !== 'claude' && t?.installed === false) status = `${cli} 미설치`;
-  else if (id !== 'claude' && !hasData && t?.logged_in === false) status = '로그인 필요';
+  else if (!claude && t?.installed === false) status = `${cli} 미설치`;
+  else if (!claude && !hasData && t?.logged_in === false) status = '로그인 필요';
   else if (q?.error) status = '조회 실패';
-  if (id === 'claude' && q?.refresh_error) status = '이전값 / 재시도';
-  if (id === 'claude' && !hasData && q?.error?.startsWith('CLAUDE_')) status = '조회 확인 필요';
+  if (claude && q?.refresh_error && q.source !== 'claude_web') status = cliExpired ? 'CLI 로그인 필요' : '이전값 / 재시도';
+  if (claude && !hasData && !cliExpired && !web?.enabled && t?.logged_in !== false && q?.error?.startsWith('CLAUDE_')) status = '조회 확인 필요';
+  if (claude && hasData && q.same_account) status = '같은 계정 연결됨';
   if (accountError) status = q.error.startsWith('CODEX_DUPLICATE_ACCOUNT') ? '같은 계정 연결됨'
     : q.error.startsWith('CODEX_ACCOUNT_MISMATCH') ? '계정 확인 필요' : '로그인 필요';
   if (signingIn) status = '로그인 중';
-  const connect = id === 'claude'
-    ? `<button class="connect" id="connectClaude" title="기존 Claude Code 연결 또는 데스크톱 및 웹 사용량 연결을 관리합니다">${hasData || cliConnected ? '연결 관리' : '계정 연결'}</button>`
-    : id !== 'claude' && t?.installed !== false
+  const connect = claude
+    ? `<button class="connect" id="connect-${id}" title="기존 Claude Code 연결 또는 데스크톱 및 웹 사용량 연결을 관리합니다">${hasData || cliConnected ? '연결 관리' : '계정 연결'}</button>`
+    : t?.installed !== false
       ? `<button class="connect" id="connectCodex${letter}" ${signingIn ? 'disabled' : ''} title="${name}에 사용할 계정을 별도로 연결합니다. Codex 앱에서 계정을 바꿔도 이 연결은 유지됩니다.">${signingIn ? '로그인 중' : hasData ? '계정 변경' : '계정 연결'}</button>` : '';
-  const detail = [q?.account_email, q?.account_plan, id === 'claude' ? claudeRefreshError(q?.refresh_error || q?.error) || status : q?.error || status,
+  const detail = [q?.account_email, q?.account_organization, q?.account_plan, claude ? claudeRefreshError(q?.refresh_error || q?.error) || status : q?.error || status,
     hasData && Number.isFinite(q.checked_at) ? `사용량 수신 ${shortDate(q.checked_at, true)}` : '',
     awaitingUsage ? `최근 CLI 호출 ${shortDate(t.result.at, true)} 성공. 현재 숫자는 이전에 받은 값이며 새 사용량을 자동 조회합니다.` : ''].filter(Boolean).join('\n');
+  const models = modelMarkup(visible?.model_limits);
   const coupon = couponMarkup(id, visible?.reset_credits, compact);
+  const couponHint = !compact && !coupon && needsWebForCoupons(id, visible)
+    ? `<button class="coupons coupon-hint" id="coupon-hint-${id}"><span>초기화 쿠폰은 웹 계정을 연결하면 표시됩니다</span><span aria-hidden="true">›</span></button>` : '';
   $(`quota${letter}`).classList.toggle('has-data', hasData);
-  $(`quota${letter}`).innerHTML = `<div class="account-name" title="${esc(detail)}"><div><span class="account-dot ${letter}"></span><strong>${name}</strong></div><span class="state" title="${esc(detail)}">${esc(status)}</span>${connect}${compact ? coupon : ''}</div>${quotaCell(visible?.five_hour, false, id === 'claude' && configured)}${quotaCell(visible?.weekly, true, id === 'claude' && configured)}${compact ? '' : coupon}`;
+  $(`quota${letter}`).innerHTML = `<div class="account-name" title="${esc(detail)}"><div><span class="account-dot ${letter}"></span><strong>${name}</strong></div><span class="state" title="${esc(detail)}">${esc(status)}</span>${connect}${compact ? coupon : ''}</div>${quotaCell(visible?.five_hour, false, claude && configured)}${quotaCell(visible?.weekly, true, claude && configured)}${models}${compact ? '' : coupon}${couponHint}`;
   if (coupon) $(`coupons-${id}`).onclick = () => showCoupons(id);
-  if (connect && id === 'claude') $('connectClaude').onclick = showClaudeHelp;
-  if (connect && id !== 'claude') $(`connectCodex${letter}`).onclick = async () => {
+  if (couponHint) $(`coupon-hint-${id}`).onclick = () => showClaudeHelp(id);
+  if (connect && claude) $(`connect-${id}`).onclick = () => showClaudeHelp(id);
+  if (connect && !claude) $(`connectCodex${letter}`).onclick = async () => {
     try { await invoke('login_tool', { id }); message = `${name}에 연결할 계정으로 로그인하세요`; }
     catch (error) { message = String(error); }
     await refresh();
@@ -224,19 +277,14 @@ function render() {
   $('pin').title = state?.widget_pinned ? '고정 해제: 바깥을 클릭하면 닫기' : '화면에 고정';
   $('reload').disabled = inFlight || !!state?.quota_refreshing;
   $('reload').setAttribute('aria-busy', String(!!state?.quota_refreshing));
-  if ($('claudeHelp').open) {
-    $('claudeHelpText').textContent = claudeHelpText();
-    $('claudeWebStatus').textContent = claudeWebStatus();
-    $('closeClaudeWindow').hidden = !state?.claude_web?.window_open;
-    $('reuseClaude').hidden = !state?.tools?.some(t => t.id === 'claude' && t.logged_in === true) && !state?.claude_connection?.configured;
-  }
+  if ($('claudeHelp').open) renderClaudeHelp();
   if ($('resetCreditsDialog').open) renderCouponDialog();
-  const couponRows = accounts.filter(({id}) => {
-    const q = state?.quotas?.[id];
-    const tool = state?.tools?.find(item => item.id === id);
-    return !q?.error?.startsWith('CODEX_') && tool?.busy !== 'signing_in' && coupons(q?.reset_credits)?.count;
+  const couponRows = accounts.filter(({ id }) => {
+    const q = visibleQuota(id);
+    return coupons(q?.reset_credits)?.count || needsWebForCoupons(id, q);
   }).length;
-  const height = compact ? 328 : 432 + couponRows * 30;
+  const modelRows = accounts.reduce((sum, { id }) => sum + (modelMarkup(visibleQuota(id)?.model_limits).match(/class="model-limit/g) || []).length, 0);
+  const height = compact ? 392 + modelRows * 26 : 528 + (couponRows + modelRows) * 30;
   if (height !== widgetHeight) { widgetHeight = height; invoke('fit_quota_widget', { height }).catch(console.warn); }
   updateTimes();
 }
@@ -259,7 +307,7 @@ async function setCompact(compact) {
 }
 async function connectClaude() {
   try {
-    await invoke('connect_claude_web');
+    await invoke('connect_claude_web', { id: selectedClaude });
     message = 'Claude 웹 로그인 창을 열었습니다';
     $('claudeHelp').close();
     await refresh();
@@ -280,15 +328,23 @@ $('closeClaudeHelp').onclick = () => $('claudeHelp').close();
 $('reconnectClaude').onclick = connectClaude;
 $('reuseClaude').onclick = async () => {
   try {
-    await invoke('reuse_claude_connection');
+    await invoke('reuse_claude_connection', { id: selectedClaude });
     message = '기존 Claude Code 연결 사용 중';
+    $('claudeHelp').close();
+  } catch (error) { message = String(error); }
+  await refresh();
+};
+$('loginClaude').onclick = async () => {
+  try {
+    await invoke('login_tool', { id: selectedClaude });
+    message = `${accounts.find(item => item.id === selectedClaude).name} 계정으로 로그인하세요`;
     $('claudeHelp').close();
   } catch (error) { message = String(error); }
   await refresh();
 };
 $('openClaudeUsage').onclick = () => invoke('open_claude_usage').catch(console.warn);
 $('closeClaudeWindow').onclick = async () => {
-  await invoke('close_claude_web').catch(console.warn);
+  await invoke('close_claude_web', { id: selectedClaude }).catch(console.warn);
   await refresh();
 };
 $('closeResetCredits').onclick = () => $('resetCreditsDialog').close();

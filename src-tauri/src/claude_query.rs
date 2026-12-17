@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-pub fn read(path: &str, cwd: &Path, timeout: Duration) -> Result<Value, String> {
+pub fn read(id: &str, path: &str, cwd: &Path, timeout: Duration) -> Result<Value, String> {
     let exe = crate::platform::find_exe("claude", path).ok_or("CLAUDE_CLI_MISSING")?;
     std::fs::create_dir_all(cwd).map_err(|_| "CLAUDE_USAGE_START_FAILED")?;
     let mut command = crate::platform::command(exe);
@@ -17,6 +17,7 @@ pub fn read(path: &str, cwd: &Path, timeout: Duration) -> Result<Value, String> 
         "--no-session-persistence", "--tools", "", "--strict-mcp-config", "--setting-sources", "",
         "--settings", r#"{"disableAllHooks":true}"#, "--disable-slash-commands",
     ]).env("PATH", path).current_dir(cwd);
+    crate::claude_usage::configure(id, &mut command);
     query(command, timeout).and_then(|value| sanitize(&value, chrono::Utc::now().timestamp()))
 }
 
@@ -87,6 +88,8 @@ fn sanitize(response: &Value, now: i64) -> Result<Value, String> {
         snapshot[key] = json!({"utilization":used, "resets_at":reset});
         found = true;
     }
+    let models = crate::claude_usage::model_limits(&response["rate_limits"]["model_scoped"]);
+    if !models.is_empty() { snapshot["model_limits"] = json!(models); }
     if found { Ok(snapshot) } else { Err("CLAUDE_USAGE_UNAVAILABLE".into()) }
 }
 
@@ -99,7 +102,10 @@ mod tests {
         let value = sanitize(&json!({"rate_limits_available":true, "subscription_type":"pro",
             "behaviors":{"private":"DO-NOT-COPY"}, "rate_limits":{
                 "five_hour":{"utilization":1.5,"resets_at":"2026-10-25T01:59:59.560913+00:00"},
-                "seven_day":{"utilization":84,"resets_at":"2026-10-28T12:59:59+00:00"}}}), 1792860000).unwrap();
+                "seven_day":{"utilization":84,"resets_at":"2026-10-28T12:59:59+00:00"},
+                "model_scoped":[{"display_name":"Fable","utilization":30,"resets_at":"2026-10-28T12:59:59+00:00"}]}}), 1792860000).unwrap();
+        assert_eq!(value["model_limits"][0]["display_name"], "Fable");
+        assert_eq!(value["model_limits"][0]["utilization"], 30.0);
         assert_eq!(value["five_hour"]["utilization"], 1.5);
         assert_eq!(value["five_hour"]["resets_at"], 1792893599_i64);
         assert_eq!(value["checked_at"], 1792860000);
@@ -157,7 +163,7 @@ mod tests {
     #[test]
     #[ignore = "Explicit live read-only check with the user's existing Claude CLI login"]
     fn live_read_only_usage() {
-        let value = read(&crate::platform::user_path(), &std::env::temp_dir().join("earlybolt-usage-check"), Duration::from_secs(25)).unwrap();
+        let value = read("claude", &crate::platform::user_path(), &std::env::temp_dir().join("earlybolt-usage-check"), Duration::from_secs(25)).unwrap();
         println!("Sanitized usage: {value}");
         assert!(value["five_hour"].is_object() || value["seven_day"].is_object());
     }

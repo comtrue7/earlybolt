@@ -16,6 +16,14 @@ pub struct Tool {
     pub login: &'static str,
 }
 
+/// Second slots share the CLI of the first one.
+pub fn binary(id: &str) -> &str {
+    match id { "codex_b" => "codex", "claude_b" => "claude", other => other }
+}
+
+/// Second accounts are opt-in for scheduled pings.
+pub fn on_by_default(id: &str) -> bool { !matches!(id, "codex_b" | "claude_b") }
+
 fn argv(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.replace("$P", PROMPT)).collect()
 }
@@ -77,6 +85,18 @@ pub fn all() -> Vec<Tool> {
         };
         let pos = entries.iter().position(|tool| tool.id == "codex").unwrap_or(0);
         entries.insert(pos + 1, b);
+        // The company Claude account runs from its own Claude Code profile folder.
+        let company = Tool {
+            id: "claude_b",
+            name: "Claude 회사",
+            light: vec![argv(&["claude", "-p", "$P", "--model", "haiku"])],
+            plain: vec![argv(&["claude", "-p", "$P"])],
+            install_sh: "curl -fsSL https://claude.ai/install.sh | bash",
+            install_ps1: "irm https://claude.ai/install.ps1 | iex",
+            login: "claude auth login --claudeai",
+        };
+        let pos = entries.iter().position(|tool| tool.id == "claude").unwrap_or(0);
+        entries.insert(pos + 1, company);
     }
     entries
 }

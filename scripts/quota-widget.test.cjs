@@ -31,7 +31,7 @@ async function widget(data) {
       core: { async invoke(method, args) {
         calls.push([method, args]);
         if (method === 'get_state') return data;
-        if (method === 'connect_claude_web') data.claude_web = {enabled: true};
+        if (method === 'connect_claude_web') data.claude_web = {...data.claude_web, [args.id]: {enabled: true}};
         if (method === 'update_settings') Object.assign(data,args.patch);
       }},
       event: { async listen(name,listener) {events[name]=listener;} }
@@ -73,7 +73,7 @@ test('Claude has its own usage row and missing connection is actionable', async 
   });
   assert.match(elements.get('quotaC').innerHTML, /Claude/);
   assert.match(elements.get('quotaC').innerHTML, /CLI 연결됨/);
-  await elements.get('connectClaude').onclick();
+  await elements.get('connect-claude').onclick();
   assert.equal(elements.get('claudeHelp').open, true);
   assert.equal(elements.get('reuseClaude').hidden, false);
   assert.match(elements.get('claudeHelpText').textContent, /처음 한 번 로그인/);
@@ -86,12 +86,12 @@ test('Claude has its own usage row and missing connection is actionable', async 
 
 test('existing Claude Code connection is reused without opening another login', async () => {
   const { elements, calls } = await widget({
-    tools:[{id:'claude', installed:true, logged_in:true}], claude_connection:{configured:true},
-    claude_web:{enabled:true,error:'Claude web login required'}, quotas:{claude:{error:'Waiting for Claude Code usage response'}}
+    tools:[{id:'claude', installed:true, logged_in:true}], claude_connection:{claude:{configured:true}},
+    claude_web:{claude:{enabled:true,error:'Claude web login required'}}, quotas:{claude:{error:'Waiting for Claude Code usage response'}}
   });
   assert.match(elements.get('quotaC').innerHTML, /CLI 연결됨/);
   assert.doesNotMatch(elements.get('quotaC').innerHTML, />로그인</);
-  await elements.get('connectClaude').onclick();
+  await elements.get('connect-claude').onclick();
   assert.match(elements.get('claudeHelpText').textContent, /다시 로그인할 필요 없이/);
   await elements.get('reuseClaude').onclick();
   assert.ok(calls.some(([name])=>name==='reuse_claude_connection'));
@@ -158,14 +158,14 @@ test('reset information prioritizes time remaining and omits repeated captions',
 
 test('Claude web login works without a CLI installation and explains session persistence', async () => {
   const { elements, calls } = await widget({
-    claude_web: {enabled: true},
+    claude_web: {claude: {enabled: true}},
     quotas: {claude: {error: 'Waiting for Claude Code usage response'}},
     tools: [{id: 'claude', installed: false, logged_in: false}]
   });
   assert.match(elements.get('quotaC').innerHTML, /사용량 대기/);
   assert.match(elements.get('quotaC').innerHTML, /수신 대기/);
   assert.doesNotMatch(elements.get('quotaC').innerHTML, /연결 필요/);
-  await elements.get('connectClaude').onclick();
+  await elements.get('connect-claude').onclick();
   assert.ok(!calls.some(([name]) => name === 'connect_claude_usage'));
   assert.match(elements.get('claudeHelpText').textContent, /처음 한 번 로그인/);
   assert.match(elements.get('claudeHelpText').textContent, /세션을 PC에 저장/);
@@ -234,7 +234,7 @@ test('coupons show the nearest expiry and open a list with every expiry', async 
   }, tools: [{id:'codex', installed:true}]});
   assert.match(elements.get('quotaA').innerHTML, /초기화 2회/);
   assert.match(elements.get('quotaA').innerHTML, /만료/);
-  assert.ok(calls.some(([name, args]) => name === 'fit_quota_widget' && args.height === 462));
+  assert.ok(calls.some(([name, args]) => name === 'fit_quota_widget' && args.height === 558));
   elements.get('coupons-codex').onclick();
   assert.equal(elements.get('resetCreditsDialog').open, true);
   assert.match(elements.get('resetCreditsInfo').textContent, /a@example.com/);
@@ -274,12 +274,12 @@ test('unknown and nonexpiring coupon dates are distinct and escaped', async () =
 
 test('web failure keeps the Claude Code source explicit and offers a close action', async () => {
   const { elements, calls } = await widget({
-    claude_web:{enabled:true, window_open:true, error:'Claude web usage request failed'},
+    claude_web:{claude:{enabled:true, window_open:true, error:'Claude web usage request failed'}},
     quotas:{claude:{source:'claude_code',five_hour:{remaining_percent:99}}}, tools:[]
   });
   assert.match(elements.get('quotaC').innerHTML, /Claude Code/);
   assert.doesNotMatch(elements.get('quotaC').innerHTML, />웹 계정</);
-  await elements.get('connectClaude').onclick();
+  await elements.get('connect-claude').onclick();
   assert.match(elements.get('claudeWebStatus').textContent, /웹 사용량을 받지 못했습니다/);
   assert.equal(elements.get('closeClaudeWindow').hidden, false);
   await elements.get('closeClaudeWindow').onclick();
@@ -373,7 +373,7 @@ test('minimal view is persisted and keeps coupon details available without a ful
   assert.equal(document.body.dataset.view,'minimal');
   assert.equal(elements.get('viewMinimal')['aria-pressed'],'true');
   assert.ok(calls.some(([name,args])=>name==='update_settings'&&args.patch.widget_compact===true));
-  assert.ok(calls.some(([name,args])=>name==='fit_quota_widget'&&args.height===328));
+  assert.ok(calls.some(([name,args])=>name==='fit_quota_widget'&&args.height===392));
   assert.match(elements.get('quotaA').innerHTML,/coupon-mini/);
   elements.get('coupons-codex').onclick();
   assert.match(elements.get('resetCreditsList').innerHTML,/11월 7일/);
@@ -387,4 +387,78 @@ test('opening notification only updates the view and never doubles native automa
   await new Promise(setImmediate);
   assert.equal(calls.filter(([name])=>name==='refresh_quota').length,0);
   assert.ok(calls.filter(([name])=>name==='get_state').length>=2);
+});
+
+test('personal and company Claude accounts keep separate figures, dialogs and commands', async () => {
+  const { elements, calls } = await widget({
+    quotas: {claude: {source:'claude_cli', account_email:'me@example.com', five_hour:{remaining_percent:64}},
+      claude_b: {source:'claude_web', account_organization:'Example Team', five_hour:{remaining_percent:21}}},
+    claude_web: {claude_b: {enabled:true, checked_at:1, window_open:true, organization:'Example Team'}},
+    tools: [{id:'claude', installed:true, logged_in:true}, {id:'claude_b', installed:true, logged_in:false}]
+  });
+  assert.match(elements.get('quotaC').innerHTML, /Claude 개인/);
+  assert.match(elements.get('quotaC').innerHTML, /64%/);
+  assert.doesNotMatch(elements.get('quotaC').innerHTML, /21%|Example Team/);
+  assert.match(elements.get('quotaD').innerHTML, /Claude 회사/);
+  assert.match(elements.get('quotaD').innerHTML, /21%/);
+  assert.match(elements.get('quotaD').innerHTML, /웹 계정/);
+  elements.get('connect-claude_b').onclick();
+  assert.match(elements.get('claudeHelpTitle').textContent, /Claude 회사/);
+  assert.match(elements.get('claudeWebStatus').textContent, /Example Team/);
+  assert.equal(elements.get('loginClaude').hidden, false);
+  await elements.get('loginClaude').onclick();
+  await elements.get('reconnectClaude').onclick();
+  await elements.get('closeClaudeWindow').onclick();
+  for (const name of ['login_tool', 'connect_claude_web', 'close_claude_web'])
+    assert.deepEqual(calls.filter(([method]) => method === name).map(([, args]) => args.id), ['claude_b']);
+  elements.get('connect-claude').onclick();
+  assert.match(elements.get('claudeHelpTitle').textContent, /Claude 개인/);
+  assert.equal(elements.get('closeClaudeWindow').hidden, true);
+});
+
+test('an expired Claude Code login asks for a new login instead of looking connected', async () => {
+  const { elements } = await widget({
+    quotas: {claude: {error:'CLAUDE_USAGE_UNAVAILABLE'}}, claude_connection: {claude:{configured:true}},
+    tools: [{id:'claude', installed:true, logged_in:false}]
+  });
+  assert.match(elements.get('quotaC').innerHTML, /CLI 로그인 필요/);
+  elements.get('connect-claude').onclick();
+  assert.equal(elements.get('loginClaude').hidden, false);
+  assert.match(elements.get('claudeHelpText').textContent, /만료/);
+});
+
+test('a Fable weekly limit gets its own line only for accounts that have one', async () => {
+  const now = 1_800_000_000;
+  const { elements, calls } = await widget({now, quotas: {
+    claude: {source:'claude_cli', five_hour:{remaining_percent:64}, reset_credits:{available_count:0, credits:[]}},
+    claude_b: {source:'claude_cli', five_hour:{remaining_percent:50}, reset_credits:{available_count:0, credits:[]},
+      model_limits:[{name:'Fable', remaining_percent:12, resets_at:now+86400}, {name:'"><img src=x>', remaining_percent:80}]}
+  }, tools: []});
+  const html = elements.get('quotaD').innerHTML;
+  assert.match(html, /Fable 주간/);
+  assert.match(html, /model-limit low/);
+  assert.match(html, /12%/);
+  assert.match(html, /remaining-value">1일</);
+  assert.doesNotMatch(html, /<img/);
+  assert.doesNotMatch(elements.get('quotaC').innerHTML, /model-limit/);
+  assert.ok(calls.some(([name, args]) => name === 'fit_quota_widget' && args.height === 588));
+  await elements.get('viewMinimal').onclick();
+  assert.match(elements.get('quotaD').innerHTML, /Fable 주간/);
+  assert.ok(calls.some(([name, args]) => name === 'fit_quota_widget' && args.height === 444));
+});
+
+test('Claude coupons show their kind, and a CLI-only account explains how to see them', async () => {
+  const { elements } = await widget({quotas: {
+    claude: {source:'claude_cli', five_hour:{remaining_percent:64}},
+    claude_b: {source:'claude_web', five_hour:{remaining_percent:50}, reset_credits:{available_count:2, credits:[
+      {kind_label:'Fable 리셋', expiry_label:'2027년 3월 9일 만료'}, {kind_label:'주간 리셋', expiry_label:'12월 30일 만료'}]}}
+  }, claude_web: {claude_b:{enabled:true}}, tools: []});
+  assert.match(elements.get('quotaD').innerHTML, /초기화 2회/);
+  elements.get('coupons-claude_b').onclick();
+  assert.match(elements.get('resetCreditsTitle').textContent, /Claude 회사/);
+  assert.match(elements.get('resetCreditsList').innerHTML, /Fable 리셋[\s\S]*3월 9일[\s\S]*주간 리셋/);
+  assert.doesNotMatch(elements.get('quotaD').innerHTML, /coupon-hint/);
+  assert.match(elements.get('quotaC').innerHTML, /웹 계정을 연결하면 표시/);
+  elements.get('coupon-hint-claude').onclick();
+  assert.equal(elements.get('claudeHelp').open, true);
 });
